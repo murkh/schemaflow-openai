@@ -2,6 +2,7 @@
 import re
 
 from .guardrails import UPDATE_STMT_RE, split_rollback, strip_sql_comments
+from .statements import concurrent_segments
 
 REVIEW_SECTIONS = [
     "Target schema and table",
@@ -30,11 +31,22 @@ def _has_rollback(bundle):
     return bool(strip_sql_comments(bundle.get("rollback_sql") or "").strip())
 
 
+def _execute_body(sql):
+    """op.execute() lines in statement order; CONCURRENTLY index statements go in an autocommit block (no transaction allowed)."""
+    lines = []
+    for chunk, concurrent in concurrent_segments(sql):
+        if not strip_sql_comments(chunk).strip():
+            continue
+        line = f"op.execute({chunk!r})"
+        lines.append(f"with op.get_context().autocommit_block():\n        {line}" if concurrent else line)
+    return "\n    ".join(lines) or "pass"
+
+
 def render_alembic_migration(bundle, revision, created):
     """Alembic revision file text. SQL is embedded with repr() so any quoting/backslashes stay exact."""
     title = " ".join(str((bundle.get("change_json") or {}).get("title") or "SchemaFlow change").split())
     downgrade = (
-        f"op.execute({bundle['rollback_sql']!r})"
+        _execute_body(bundle["rollback_sql"])
         if _has_rollback(bundle)
         else 'raise NotImplementedError("SchemaFlow produced no rollback SQL; this migration is irreversible")'
     )
@@ -55,7 +67,7 @@ depends_on = None
 
 
 def upgrade():
-    op.execute({_forward_sql(bundle)!r})
+    {_execute_body(_forward_sql(bundle))}
 
 
 def downgrade():
@@ -68,9 +80,15 @@ def deployment_plan(bundle, envs):
     plan = bundle.get("plan") or {}
     ops = (bundle.get("policy") or {}).get("destructive_ops") or []
     reversible = _has_rollback(bundle)
+    concurrent = any(c for _, c in concurrent_segments(_forward_sql(bundle)))
     steps = []
     for i, env in enumerate(envs):
         gates = [f"{envs[i - 1]} deployed and postchecks green"] if i else []
+        if concurrent:
+            gates.append(
+                "non-atomic migration: statements before each CONCURRENTLY statement commit first. If one fails, do NOT re-run "
+                "`alembic upgrade`: DROP any INVALID index it left, run the remaining statements by hand, then `alembic stamp <revision>`"
+            )
         if i == len(envs) - 1:
             if ops:
                 gates.append("approval required: destructive operations " + ", ".join(sorted({o["kind"] for o in ops})))

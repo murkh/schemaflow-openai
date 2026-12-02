@@ -202,6 +202,7 @@ assert not _okpf({**_fb, "impact_json": {"risks": []}})["impact_risks_present"]
 
 # Golden fixtures: recorded LLM outputs replayed through the deterministic tail (guardrails, policy, lint, deliverables).
 import sys
+import contextlib
 import types
 
 from schemaflow.deliverables import REVIEW_SECTIONS, deployment_plan, render_alembic_migration, render_review_checklist
@@ -209,7 +210,14 @@ from schemaflow.pipeline import assemble_bundle
 
 _alembic = types.ModuleType("alembic")
 _executed = []
-_alembic.op = types.SimpleNamespace(execute=_executed.append)
+@contextlib.contextmanager
+def _autocommit_block():
+    _executed.append("BEGIN_AUTOCOMMIT")
+    yield
+    _executed.append("END_AUTOCOMMIT")
+
+
+_alembic.op = types.SimpleNamespace(execute=_executed.append, get_context=lambda: types.SimpleNamespace(autocommit_block=_autocommit_block))
 sys.modules["alembic"] = _alembic  # stub: lets the rendered migration run without the alembic package
 _fixtures = sorted(Path("fixtures/golden").glob("*.json"))
 assert len(_fixtures) >= 3
@@ -237,6 +245,45 @@ for _fx_path in _fixtures:
     _review = render_review_checklist(_b, "run.json", "group-1", "pf.json", "mig.py")
     assert all(f"\n## {s}\n" in _review for s in REVIEW_SECTIONS), _fx_path.name
     assert ("UNREQUESTED" in _review) == (not _got["no_unrequested_destructive_sql"])
+
+from schemaflow.statements import concurrent_segments, without_concurrently
+
+
+def _flags(sql):
+    segs = concurrent_segments(sql)
+    assert "".join(c for c, _ in segs) == sql
+    return [c for _, c in segs]
+
+
+_cfwd = "ALTER TABLE s.t ADD COLUMN email TEXT;\nCREATE UNIQUE INDEX CONCURRENTLY ix_e ON s.t (email);\n-- note\nCOMMENT ON COLUMN s.t.email IS 'x';\n"
+_crb = "DROP INDEX CONCURRENTLY IF EXISTS s.ix_e;\nALTER TABLE s.t DROP COLUMN email;\n"
+assert _flags(_cfwd) == [False, True, False]
+assert concurrent_segments("SELECT 1;") == [("SELECT 1;", False)] and without_concurrently("SELECT 1;") == "SELECT 1;"
+assert "CONCURRENTLY" not in without_concurrently(_cfwd + _crb) and "CREATE UNIQUE INDEX ix_e" in without_concurrently(_cfwd)
+assert _flags("ALTER TABLE a ADD COLUMN b int; CREATE INDEX CONCURRENTLY i ON a (b);") == [False, True]  # same line
+assert _flags("REINDEX INDEX CONCURRENTLY ix_e;\r\nALTER TABLE p DETACH PARTITION p1 CONCURRENTLY;\r\n") == [True, True, False]  # CRLF tail kept
+assert without_concurrently("REINDEX INDEX CONCURRENTLY ix_e;") == "REINDEX INDEX ix_e;"  # sqlglot keeps REINDEX as raw command text
+assert _flags("CREATE INDEX CONCURRENTLY i ON a (b) WHERE c = ';';") == [True]  # ';' in a string is not a boundary
+_not_conc = (
+    "REFRESH MATERIALIZED VIEW CONCURRENTLY mv;\n/* CREATE INDEX CONCURRENTLY x ON y (z); */\n"
+    "COMMENT ON TABLE a IS 'CONCURRENTLY';\nDO $$ BEGIN EXECUTE 'CREATE INDEX CONCURRENTLY q ON r (s)'; END $$;\n"
+)
+assert _flags(_not_conc) == [False] and without_concurrently(_not_conc) == _not_conc
+_cb = {"change_json": {"title": "t"}, "sql_formatted": _cfwd, "rollback_sql": _crb, "plan": {}, "policy": {}}
+_ns = {}
+exec(compile(render_alembic_migration(_cb, "abc", "now"), "concurrent_mig", "exec"), _ns)
+_executed.clear()
+_ns["upgrade"]()
+assert _executed == ["ALTER TABLE s.t ADD COLUMN email TEXT;", "BEGIN_AUTOCOMMIT", "\nCREATE UNIQUE INDEX CONCURRENTLY ix_e ON s.t (email);", "END_AUTOCOMMIT", "\n-- note\nCOMMENT ON COLUMN s.t.email IS 'x';\n"], _executed
+_executed.clear()
+_ns["downgrade"]()
+assert _executed == ["BEGIN_AUTOCOMMIT", "DROP INDEX CONCURRENTLY IF EXISTS s.ix_e;", "END_AUTOCOMMIT", "\nALTER TABLE s.t DROP COLUMN email;\n"], _executed
+assert all(any("alembic stamp" in g for g in s["gates"]) for s in deployment_plan(_cb, ["dev", "prod"]))
+_ns = {}
+exec(compile(render_alembic_migration({**_cb, "sql_formatted": "-- nothing to do\n"}, "abc", "now"), "empty_mig", "exec"), _ns)
+_executed.clear()
+_ns["upgrade"]()
+assert _executed == []  # comment-only forward SQL renders `pass`, still compiles
 del sys.modules["alembic"]
 
 from schemaflow.guardrails import dry_run_checks
@@ -255,10 +302,11 @@ if _test_dsn:
     assert _okdr(_fwd + "-- === ROLLBACK ===\nDROP TABLE public.sf_dryrun_new;\nALTER TABLE public.sf_dryrun_t DROP COLUMN email;") == {"sql_executes_on_postgres": True, "rollback_executes_on_postgres": True}
     assert _okdr(_fwd + "-- === ROLLBACK ===\nALTER TABLE public.sf_dryrun_t DROP COLUMN nope;") == {"sql_executes_on_postgres": True, "rollback_executes_on_postgres": False}
     assert _okdr("INSERT INTO public.sf_dryrun_t SELECT id FROM public.sf_dryrun_t WHERE email IS NULL;\nALTER TABLE public.sf_dryrun_t ADD COLUMN email TEXT;") == {"sql_executes_on_postgres": False, "rollback_executes_on_postgres": True}  # column used before ALTER
-    assert not _okdr("CREATE INDEX CONCURRENTLY ix_sf ON public.sf_dryrun_t (id);")["sql_executes_on_postgres"]  # not allowed in a transaction (nor in Alembic's)
+    assert _okdr("CREATE INDEX CONCURRENTLY ix_sf ON public.sf_dryrun_t (id);")["sql_executes_on_postgres"]  # validated as a plain build inside the rolled-back txn
+    assert not _okdr("CREATE INDEX CONCURRENTLY ix_sf ON public.sf_dryrun_t (nope);")["sql_executes_on_postgres"]
     with psycopg.connect(_test_dsn, autocommit=True) as _c:  # nothing committed
         assert [r[0] for r in _c.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'sf_dryrun_t'")] == ["id"]
-        assert _c.execute("SELECT to_regclass('public.sf_dryrun_new')").fetchone()[0] is None
+        assert _c.execute("SELECT to_regclass('public.sf_dryrun_new'), to_regclass('public.ix_sf')").fetchone() == (None, None)
         _c.execute("DROP TABLE public.sf_dryrun_t")
 
 _dp = deployment_plan({"plan": {}, "policy": {"destructive_ops": [{"kind": "alter_column_type"}]}, "rollback_sql": "-- none"}, ["dev", "prod"])

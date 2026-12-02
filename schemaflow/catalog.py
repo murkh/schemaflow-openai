@@ -6,7 +6,7 @@ DRY_RUN_TIMEOUTS = "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout =
 def dry_run(dsn, forward_sql, rollback_sql=None):
     """Run forward SQL (then rollback SQL, if given) inside ONE transaction that is always rolled back.
     Returns (forward_error, rollback_error); None = ran clean. Takes real locks while running and
-    non-transactional side effects (sequences, CONCURRENTLY errors) still apply: use a non-prod DSN."""
+    non-transactional side effects (sequences) still apply: use a non-prod DSN."""
     conn = psycopg.connect(dsn)  # autocommit off: every execute below shares one transaction
     try:
         conn.execute(DRY_RUN_TIMEOUTS)

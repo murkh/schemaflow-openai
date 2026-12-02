@@ -10,6 +10,7 @@ from sqlglot import exp
 
 from .catalog import dry_run
 from .config import SCHEMAFLOW_TRACE_GROUP_ID
+from .statements import without_concurrently
 from .tracing import flush_traces, trace_function_result
 
 
@@ -243,6 +244,12 @@ def run_stages_1_2_guardrails(change_json, impact_json, catalog=None):
     return _run_guardrails("Stages 1-2", "stages_1_2_guardrails", stages_1_2_checks(change_json, impact_json, catalog))
 
 
+def _concurrently_note(sql):
+    if without_concurrently(sql) == sql:
+        return ""
+    return "; CONCURRENTLY statements checked as plain transactional builds only, real run is non-atomic (see deployment plan)"
+
+
 def dry_run_checks(dsn, sql_text):
     """Execute forward + rollback SQL against a real Postgres in a rolled-back transaction; skipped without a DSN."""
     names = ("sql_executes_on_postgres", "rollback_executes_on_postgres")
@@ -250,15 +257,15 @@ def dry_run_checks(dsn, sql_text):
         return [{"name": n, "ok": True, "detail": "SCHEMAFLOW_DRYRUN_DSN unset (skipped)"} for n in names]
     forward, rollback = split_rollback(sql_text or "")
     has_rollback = bool(strip_sql_comments(rollback).strip())
-    forward_error, rollback_error = dry_run(dsn, forward, rollback if has_rollback else None)
+    forward_error, rollback_error = dry_run(dsn, without_concurrently(forward), without_concurrently(rollback) if has_rollback else None)
     if not has_rollback:
         rollback_check = (True, "no rollback SQL to run (rollback_sql_present covers it) (skipped)")
     elif forward_error:
         rollback_check = (False, "not run: forward SQL failed")
     else:
-        rollback_check = (rollback_error is None, rollback_error or "rollback SQL ran after forward SQL")
+        rollback_check = (rollback_error is None, rollback_error or "rollback SQL ran after forward SQL" + _concurrently_note(rollback))
     return [
-        {"name": names[0], "ok": forward_error is None, "detail": forward_error or "forward SQL ran in a rolled-back transaction"},
+        {"name": names[0], "ok": forward_error is None, "detail": forward_error or "forward SQL ran in a rolled-back transaction" + _concurrently_note(forward)},
         {"name": names[1], "ok": rollback_check[0], "detail": rollback_check[1]},
     ]
 
