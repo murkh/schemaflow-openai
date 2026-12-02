@@ -3,8 +3,10 @@ import os
 from importlib.metadata import version
 import uuid
 
+from dotenv import load_dotenv
 from openai import OpenAI
 
+load_dotenv()
 
 AGENTS_SDK_VERSION = version("openai-agents")
 

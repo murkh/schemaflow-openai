@@ -33,6 +33,10 @@ assert not _ok({**good_change, "operations": []}, good_impact)["parse_output_wel
 assert not _ok({**good_change, "target_table": None}, good_impact)["parse_output_well_formed"]
 assert not _ok(good_change, {"impacted_objects": [{"type": "table", "name": "sales.orders"}]})["impacted_objects_well_formed"]
 assert not _ok(good_change, {"impacted_objects": [{"type": "view", "name": None, "reason": "x"}]})["impact_includes_target"]
+all_change = {"target_schema": None, "target_table": None, "scope": "all_tables", "operations": [{"op": "modify_column"}]}
+assert all(_ok(all_change, {"impacted_objects": [{"type": "table", "name": "all tables with int PKs", "reason": "x"}]}).values())
+assert not _ok({**all_change, "operations": []}, good_impact)["parse_output_well_formed"]
+assert not _ok(all_change, {"impacted_objects": []})["impact_includes_target"]
 assert _ok(None, None) == {"parse_output_well_formed": False, "impact_includes_target": False, "impacted_objects_well_formed": True}
 from schemaflow.guardrails import stages_3_4_checks
 

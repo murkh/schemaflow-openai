@@ -16,6 +16,7 @@ class ChangeRequestModel(SchemaFlowBaseModel):
     domain: str | None = None
     target_schema: str | None = None
     target_table: str | None = None
+    scope: str = "table"
     operations: list[OperationModel] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
 

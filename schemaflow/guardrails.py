@@ -14,16 +14,18 @@ def stages_1_2_checks(change_json, impact_json):
     target_schema = (change.get("target_schema") or "").strip()
     target_table = (change.get("target_table") or "").strip()
     ops = change.get("operations")
+    all_tables = change.get("scope") == "all_tables"
     impacted = (impact_json.get("impacted_objects") if isinstance(impact_json, dict) else None) or []
     target_fqn = f"{target_schema}.{target_table}".upper() if target_schema and target_table else ""
     names = [(o.get("name") or "").upper() for o in impacted if isinstance(o, dict)]
-    target_in_impact = any(n == target_fqn or (target_table and target_table.upper() in n) for n in names)
+    # all-tables requests have no single target to match; any impacted object counts.
+    target_in_impact = all_tables or any(n == target_fqn or (target_table and target_table.upper() in n) for n in names)
     malformed = [i for i, o in enumerate(impacted) if not (isinstance(o, dict) and o.get("type") and o.get("name") and o.get("reason"))]
     return [
         {
             "name": "parse_output_well_formed",
-            "ok": bool(target_schema and target_table and isinstance(ops, list) and ops),
-            "detail": f"target={target_schema}.{target_table}, ops={len(ops) if isinstance(ops, list) else 0}",
+            "ok": bool((all_tables or (target_schema and target_table)) and isinstance(ops, list) and ops),
+            "detail": f"target={'<all tables>' if all_tables else f'{target_schema}.{target_table}'}, ops={len(ops) if isinstance(ops, list) else 0}",
         },
         {
             "name": "impact_includes_target",

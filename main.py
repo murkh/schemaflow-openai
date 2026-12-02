@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 
 from agents import FileSearchTool, trace
 
@@ -36,12 +38,14 @@ Required keys:
   "domain": str|null,
   "target_schema": str|null,
   "target_table": str|null,
+  "scope": "table"|"all_tables",
   "operations": [{"op": str, "details": object}],
   "notes": []
 }
 Rules:
 - Use lowercase op names.
 - If schema/table unknown, set null.
+- If the request applies to all tables (not one specific table), set scope "all_tables" and target_schema/target_table null; otherwise scope "table".
 - Keep details explicit and typed where possible.
 """.strip()
 
@@ -136,6 +140,7 @@ def main():
         change_json.setdefault("domain", None)
         change_json.setdefault("target_schema", None)
         change_json.setdefault("target_table", None)
+        change_json.setdefault("scope", "table")
         if not isinstance(change_json.get("operations"), list):
             change_json["operations"] = [change_json.get("operations")] if change_json.get("operations") else []
         if not isinstance(change_json.get("notes"), list):
@@ -225,7 +230,15 @@ def main():
             "validation": validation,
         }
         trace_function_result("Final bundle assembled", output_obj=bundle)
+    with trace("SchemaFlow Save Artifact", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "save_artifact"}):
+        out_dir = Path("artifacts/runs")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_path = out_dir / f"schemaflow_run_{ts}.json"
+        out_path.write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
+        trace_function_result("Run artifact saved", input_obj={"bundle_keys": sorted(bundle.keys())}, output_obj={"path": str(out_path.resolve()), "bytes": out_path.stat().st_size})
     flush_traces()
+    print("Saved artifact:", out_path.resolve())
     pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": validation["valid"], "issues": validation["issues"]})
 
 
