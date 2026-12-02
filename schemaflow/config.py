@@ -1,0 +1,36 @@
+from datetime import datetime, timezone
+import os
+from importlib.metadata import version
+import uuid
+
+from openai import OpenAI
+
+
+AGENTS_SDK_VERSION = version("openai-agents")
+
+
+def _clean_openai_api_key(value):
+    key = (value or "").strip()
+    if not key:
+        raise RuntimeError("OPENAI_API_KEY is required")
+    return key
+
+
+os.environ["OPENAI_API_KEY"] = _clean_openai_api_key(os.getenv("OPENAI_API_KEY"))
+
+
+MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
+TRACE_INCLUDE_SENSITIVE_DATA = os.getenv(
+    "OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "false"
+).lower() in {"1", "true", "yes", "on"}
+os.environ["OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA"] = (
+    "true" if TRACE_INCLUDE_SENSITIVE_DATA else "false"
+)
+SCHEMAFLOW_TRACE_GROUP_ID = os.getenv("SCHEMAFLOW_TRACE_GROUP_ID") or (
+    "schemaflow-cookbook-"
+    + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    + "-"
+    + uuid.uuid4().hex[:8]
+)
+os.environ["SCHEMAFLOW_TRACE_GROUP_ID"] = SCHEMAFLOW_TRACE_GROUP_ID
+client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
