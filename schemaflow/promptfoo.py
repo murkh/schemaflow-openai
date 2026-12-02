@@ -17,6 +17,7 @@ PROMPTFOO_RESULTS_DIR = PROMPTFOO_DIR / "results"
 NPM_CACHE_DIR = PROMPTFOO_DIR / ".npm-cache"
 PROMPTFOO_LATEST_JSON = PROMPTFOO_RESULTS_DIR / "schemaflow_cookbook_eval_latest.json"
 PROMPTFOO_LATEST_HTML = PROMPTFOO_RESULTS_DIR / "schemaflow_cookbook_eval_latest.html"
+PROMPTFOO_TESTS_FAILED_EXIT = 100  # promptfoo's exit code when the eval ran but some assertions failed
 
 REQUIRED_NODE = "^20.20.0 or >=22.22.0"
 RUN_EXTRA_REGRESSION_CASES = os.getenv(
@@ -216,7 +217,7 @@ def run_promptfoo_eval():
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     result_json = PROMPTFOO_RESULTS_DIR / f"schemaflow_cookbook_eval_{run_id}.json"
     result_html = PROMPTFOO_RESULTS_DIR / f"schemaflow_cookbook_eval_{run_id}.html"
-    subprocess.run(
+    proc = subprocess.run(
         [
             shutil.which("npx"), "--yes", "promptfoo@latest", "eval",
             "-c", "promptfooconfig.yaml",
@@ -226,13 +227,16 @@ def run_promptfoo_eval():
             "-o", result_json.relative_to(PROMPTFOO_DIR).as_posix(), result_html.relative_to(PROMPTFOO_DIR).as_posix(),
         ],
         cwd=PROMPTFOO_DIR,
-        check=True,
     )
+    # Promptfoo exits 100 when the run completed but some test cases failed; results are still written.
+    if proc.returncode not in (0, PROMPTFOO_TESTS_FAILED_EXIT):
+        raise subprocess.CalledProcessError(proc.returncode, proc.args)
     shutil.copyfile(result_json, PROMPTFOO_LATEST_JSON)
     shutil.copyfile(result_html, PROMPTFOO_LATEST_HTML)
     print(f"\nSaved Promptfoo results:\n  {result_json}\n  {result_html}")
     print(f"Latest aliases:\n  {PROMPTFOO_LATEST_JSON}\n  {PROMPTFOO_LATEST_HTML}")
     print(f"Trace group:\n  {os.environ['SCHEMAFLOW_TRACE_GROUP_ID']}")
+    return proc.returncode
 
 
 def review_latest_promptfoo_results():

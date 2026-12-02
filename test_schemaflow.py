@@ -82,6 +82,9 @@ assert not _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TE
 assert _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TEXT;\nUPDATE t SET email = 'x';")["sql_has_required_statements"]
 assert _ok34("add email with an index", "ALTER\n TABLE t ADD COLUMN email TEXT;\nCREATE\n  INDEX ix ON t (email);")["sql_has_required_statements"]
 assert _ok34("update the email column type", "ALTER TABLE t ALTER COLUMN email TYPE TEXT;")["sql_has_required_statements"]  # "update" alone needs no UPDATE
+for _neg in ("Add email. No historical backfill is required.", "Add email without backfilling it.", "Add email; backfill is not needed."):
+    assert _ok34(_neg, "ALTER TABLE t ADD COLUMN email TEXT;")["sql_has_required_statements"], _neg
+assert not _ok34("No index needed. Backfill it from crm.customers.", "ALTER TABLE t ADD COLUMN email TEXT;")["sql_has_required_statements"]  # negation in another sentence doesn't cancel
 assert _ok34("x", "CREATE EXTENSION IF NOT EXISTS pgcrypto;\nDO $$ BEGIN ALTER TABLE t ADD COLUMN email TEXT; END $$;")["sql_parses_as_postgres"]
 assert not _ok34("x", "ALTER TABLE t MODIFY email VARCHAR(10);")["sql_parses_as_postgres"]  # MySQL syntax
 assert not _ok34("x", "ALTER TABLE (( garbage")["sql_parses_as_postgres"]

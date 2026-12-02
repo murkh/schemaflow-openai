@@ -63,8 +63,10 @@ def main():
     setup_promptfoo_runtime()
     ensure_promptfoo_node_runtime()
     write_promptfoo_config(change_text, PDF_PATH)
-    run_promptfoo_eval()
+    returncode = run_promptfoo_eval()
     review_latest_promptfoo_results()
+    if returncode:
+        raise SystemExit(returncode)  # some eval cases failed: keep a non-zero exit for CI after the review is printed
 
 
 if __name__ == "__main__":

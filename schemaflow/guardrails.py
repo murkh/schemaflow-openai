@@ -129,10 +129,19 @@ _DTYPE_RE = re.compile(
 _TARGET_RE = re.compile(r"\b(?:to|from|in|on)\s+([A-Za-z_][\w$]*)\.([A-Za-z_][\w$]*)", re.I)
 
 
+# "No (historical) backfill is required", "without backfilling", "backfill is not needed": not a backfill request.
+# ponytail: same-clause negation regex; an LLM intent field on change_json if phrasing outgrows it.
+_NEGATED_BACKFILL_RE = re.compile(
+    r"\b(?:no|not|without|never|skip\w*)\b[^.;\n]*?\bbackfill\w*"
+    r"|\bbackfill\w*\b[^.;\n]*?\b(?:not|isn't|no\s+longer)\s+(?:required|needed|necessary)\b",
+    re.I,
+)
+
+
 def _required_statements(text):
     """SQL statement kinds the change request demands: {label: regex to find it in SQL}."""
     required = {"ALTER TABLE": r"\balter\s+table\b"}
-    if re.search(r"\b(?:backfill|source\s+it\s+from)\b", text, re.I):
+    if re.search(r"\b(?:backfill|source\s+it\s+from)\b", re.sub(_NEGATED_BACKFILL_RE, "", text), re.I):
         required["UPDATE"] = r"\bupdate\b"
     if re.search(r"\bindex\b", text, re.I):
         required["CREATE INDEX"] = r"\bcreate\s+(?:unique\s+)?index\b"
