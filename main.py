@@ -10,6 +10,7 @@ from schemaflow import (
     IMPACT_OUTPUT_SCHEMA,
     MODEL,
     PDF_PATH,
+    PLAN_OUTPUT_SCHEMA,
     RAG_MAX_RESULTS,
     RAG_VECTOR_STORE_ID,
     SCHEMAFLOW_TRACE_GROUP_ID,
@@ -19,6 +20,7 @@ from schemaflow import (
     flush_traces,
     pretty,
     run_schemaflow_json_agent,
+    run_schemaflow_text_agent,
     run_stages_1_2_guardrails,
 )
 
@@ -59,6 +61,37 @@ Rules:
 - Be conservative when uncertain.
 - Call out data quality/backfill risks explicitly.
 - If File Search context is available, use it to ground table, column, and downstream-impact claims.
+""".strip()
+
+PLAN_SYSTEM = """
+You are a senior data engineer creating a safe execution plan.
+Inputs:
+- change_json
+- impact_json
+Return JSON:
+{
+  "plan_steps": [{"id": "str", "description": "str"}],
+  "prechecks": [str],
+  "postchecks": [str],
+  "rollback": [str]
+}
+Guidance:
+- Include practical pre/post checks.
+- Keep steps executable and concise.
+""".strip()
+
+SQL_SYSTEM = """
+You are a senior data engineer producing SQL for multi-layer data stacks.
+Output a SINGLE plaintext script with FOUR sections in order:
+1) -- === LANDING (ODS) ===
+2) -- === STAGING (STG) ===
+3) -- === CORE (DIM/FACT/VIEW) ===
+4) -- === MARTS (SERVING) ===
+Rules:
+- PostgreSQL dialect.
+- Prefer idempotent DDL where possible.
+- Propagate requested changes through downstream layers.
+- Include concise assumptions as comments.
 """.strip()
 
 
@@ -139,6 +172,31 @@ def main():
     print(f"Stages 1-2 Output Guardrails: {'PASS' if passed else 'FAIL'}")
     for c in checks:
         print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
+
+    # =============================================================
+    # Stage 3 - Execution Plan
+    # =============================================================
+    print("\n" + "=" * 60)
+    print("Stage 3 - Execution Plan")
+    print("=" * 60)
+    plan_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "IMPACT_JSON:\n" + json.dumps(impact_json, ensure_ascii=False)])
+    plan_json, plan_agent_result = run_schemaflow_json_agent(name="SchemaFlow Plan Agent", instructions=PLAN_SYSTEM, prompt=plan_user, output_schema=PLAN_OUTPUT_SCHEMA, workflow_name="SchemaFlow Stage 3 Execution Plan", metadata={"stage": "execution_plan"})
+    if isinstance(plan_json, dict):
+        plan_json.setdefault("plan_steps", [])
+        plan_json.setdefault("prechecks", [])
+        plan_json.setdefault("postchecks", [])
+        plan_json.setdefault("rollback", [])
+    pretty(plan_json)
+
+    # =============================================================
+    # Stage 4 - SQL Generation
+    # =============================================================
+    print("\n" + "=" * 60)
+    print("Stage 4 - SQL Generation")
+    print("=" * 60)
+    sql_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "PLAN_JSON:\n" + json.dumps(plan_json, ensure_ascii=False)])
+    sql_text, sql_agent_result = run_schemaflow_text_agent(name="SchemaFlow SQL Agent", instructions=SQL_SYSTEM, prompt=sql_user, workflow_name="SchemaFlow Stage 4 SQL Generation", metadata={"stage": "sql_generation"})
+    print(sql_text[:5000])
     flush_traces()
 
 
