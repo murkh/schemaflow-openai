@@ -15,8 +15,9 @@ class ChangeRequestModel(SchemaFlowBaseModel):
     title: str | None = None
     domain: str | None = None
     target_schema: str | None = None
+    target_table: str | None = None
     operations: list[OperationModel] = Field(default_factory=list)
-    notes: str | None = None
+    notes: list[str] = Field(default_factory=list)
 
 
 class ImpactObjectModel(SchemaFlowBaseModel):

@@ -1,6 +1,7 @@
 import json
 
 from agents import RunConfig, function_span
+from agents.tracing import get_trace_provider
 
 from .config import SCHEMAFLOW_TRACE_GROUP_ID, TRACE_INCLUDE_SENSITIVE_DATA
 
@@ -41,3 +42,7 @@ def trace_function_result(name: str, *, input_obj=None, output_obj=None):
         else None,
     ):
         pass
+
+
+def flush_traces():
+    get_trace_provider().force_flush()

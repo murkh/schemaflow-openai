@@ -1,16 +1,127 @@
+import json
 import os
+import sys
+
+from agents import FileSearchTool
 
 from schemaflow import (
     AGENTS_SDK_VERSION,
+    CHANGE_OUTPUT_SCHEMA,
+    IMPACT_OUTPUT_SCHEMA,
     MODEL,
+    RAG_MAX_RESULTS,
+    RAG_VECTOR_STORE_ID,
     SCHEMAFLOW_TRACE_GROUP_ID,
     TRACE_INCLUDE_SENSITIVE_DATA,
+    agent_file_search_results,
+    flush_traces,
+    pretty,
+    run_schemaflow_json_agent,
 )
 
 
-if __name__ == "__main__":
+PARSE_SYSTEM = """
+You are a precise information extraction system for database change requests.
+Return STRICT JSON only (no prose, no code fences, no comments).
+Required keys:
+{
+  "title": str,
+  "domain": str|null,
+  "target_schema": str|null,
+  "target_table": str|null,
+  "operations": [{"op": str, "details": object}],
+  "notes": []
+}
+Rules:
+- Use lowercase op names.
+- If schema/table unknown, set null.
+- Keep details explicit and typed where possible.
+""".strip()
+
+IMPACT_SYSTEM = """
+You are a cautious impact analysis assistant.
+Inputs:
+- change_json: normalized change request.
+- optional File Search context from an uploaded IFD/reference PDF.
+Task:
+Return JSON exactly as:
+{
+  "impacted_objects": [
+    {"type":"table|column|fk|index|view","name":str,"reason":str,"source":"file_search|ifd|inference"}
+  ],
+  "risks": [str],
+  "assumptions": [str]
+}
+Rules:
+- Be conservative when uncertain.
+- Call out data quality/backfill risks explicitly.
+- If File Search context is available, use it to ground table, column, and downstream-impact claims.
+""".strip()
+
+
+def main():
     print("Using model:", MODEL)
     print("OpenAI Agents SDK:", AGENTS_SDK_VERSION)
     print("OpenAI organization:", os.getenv("OPENAI_ORG_ID") or "(default for API key)")
     print("Trace group:", SCHEMAFLOW_TRACE_GROUP_ID)
     print("Trace payloads include prompts/outputs:", TRACE_INCLUDE_SENSITIVE_DATA)
+
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], encoding="utf-8") as f:
+            change_text = f.read()
+    else:
+        change_text = sys.stdin.read()
+    if not change_text.strip():
+        raise SystemExit("Change request text required: pass a file path or pipe via stdin")
+    rag_vector_store_id = RAG_VECTOR_STORE_ID
+
+    # =============================================================
+    # Stage 1 - Parse Change Request
+    # =============================================================
+    print("=" * 60)
+    print("Stage 1 - Parse Change Request")
+    print("=" * 60)
+    parse_user = "Change Request:\n\n" + change_text
+    change_json, parse_agent_result = run_schemaflow_json_agent(name="SchemaFlow Parse Agent", instructions=PARSE_SYSTEM, prompt=parse_user, output_schema=CHANGE_OUTPUT_SCHEMA, workflow_name="SchemaFlow Stage 1 Parse", metadata={"stage": "parse_change_request"})
+    if isinstance(change_json, dict):
+        change_json.setdefault("title", None)
+        change_json.setdefault("domain", None)
+        change_json.setdefault("target_schema", None)
+        change_json.setdefault("target_table", None)
+        if not isinstance(change_json.get("operations"), list):
+            change_json["operations"] = [change_json.get("operations")] if change_json.get("operations") else []
+        if not isinstance(change_json.get("notes"), list):
+            change_json["notes"] = []
+    pretty(change_json)
+
+    # =============================================================
+    # Stage 2 - Impact Analysis
+    # =============================================================
+    print("\n" + "=" * 60)
+    print("Stage 2 - Impact Analysis")
+    print("=" * 60)
+    impact_user_parts = ["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False)]
+    impact_tools = []
+    if rag_vector_store_id:
+        impact_tools.append(FileSearchTool(vector_store_ids=[rag_vector_store_id], max_num_results=RAG_MAX_RESULTS, include_search_results=True))
+        impact_user_parts.append("Use the file_search tool against the uploaded PDF to look for relevant IFD, schema, table, column, lineage, and downstream dependency context before returning JSON.")
+    impact_json, impact_agent_result = run_schemaflow_json_agent(name="SchemaFlow Impact Agent", instructions=IMPACT_SYSTEM, prompt="\n\n".join(impact_user_parts), output_schema=IMPACT_OUTPUT_SCHEMA, tools=impact_tools, workflow_name="SchemaFlow Stage 2 Impact Analysis", metadata={"stage": "impact_analysis", "rag_enabled": bool(rag_vector_store_id)})
+    try:
+        rag_file_search_results = agent_file_search_results(impact_agent_result)
+    except Exception as exc:
+        rag_file_search_results = []
+        print(f"File Search result summary skipped: {type(exc).__name__}: {exc}")
+    if rag_vector_store_id:
+        print("File Search results returned:", len(rag_file_search_results))
+        for i, result in enumerate(rag_file_search_results, start=1):
+            print(f"{i}. {result.get('filename') or result.get('file_id')} score={result.get('score')}")
+    if isinstance(impact_json, dict):
+        impact_json.setdefault("impacted_objects", [])
+        impact_json.setdefault("risks", [])
+        impact_json.setdefault("assumptions", [])
+    pretty(impact_json)
+    flush_traces()
+
+
+if __name__ == "__main__":
+    main()

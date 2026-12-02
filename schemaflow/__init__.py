@@ -1,6 +1,8 @@
 from .config import (
     AGENTS_SDK_VERSION,
     MODEL,
+    RAG_MAX_RESULTS,
+    RAG_VECTOR_STORE_ID,
     SCHEMAFLOW_TRACE_GROUP_ID,
     TRACE_INCLUDE_SENSITIVE_DATA,
     client,
@@ -20,4 +22,4 @@ from .models import (
 )
 from .runner import run_schemaflow_json_agent, run_schemaflow_text_agent
 from .serialization import pretty
-from .tracing import trace_function_result
+from .tracing import flush_traces, trace_function_result
