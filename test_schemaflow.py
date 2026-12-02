@@ -34,4 +34,33 @@ assert not _ok({**good_change, "target_table": None}, good_impact)["parse_output
 assert not _ok(good_change, {"impacted_objects": [{"type": "table", "name": "sales.orders"}]})["impacted_objects_well_formed"]
 assert not _ok(good_change, {"impacted_objects": [{"type": "view", "name": None, "reason": "x"}]})["impact_includes_target"]
 assert _ok(None, None) == {"parse_output_well_formed": False, "impact_includes_target": False, "impacted_objects_well_formed": True}
+from schemaflow.guardrails import stages_3_4_checks
+
+
+def _ok34(text, sql, cols=("email",), plan=None, table=None):
+    change = {"target_table": table, "operations": [{"op": "add_column", "details": {"column": c}} for c in cols]}
+    plan = plan if plan is not None else {k: ["x"] for k in ["plan_steps", "prechecks", "postchecks", "rollback"]}
+    return {c["name"]: c["ok"] for c in stages_3_4_checks(text, change, plan, sql)}
+
+
+assert not _ok34("add column qty INT", "ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY (id);", cols=("qty",))["data_type_propagated_to_sql"]
+assert _ok34("add column email VARCHAR (255) nullable", "ALTER TABLE t ADD COLUMN email VARCHAR(255);")["data_type_propagated_to_sql"]
+assert not _ok34("add column email TEXT not null", "ALTER TABLE t ADD COLUMN email TEXT;\nSELECT 1 FROM t WHERE email IS NOT NULL;")["nullability_matches_request"]
+assert not _ok34("add nullable column", "ALTER TABLE t ADD COLUMN email TEXT;", cols=())["nullability_matches_request"]
+assert _ok34("add non-nullable column email TEXT", "ALTER TABLE t ADD COLUMN email TEXT NOT NULL;")["nullability_matches_request"]
+assert not _ok34("add column email TEXT nullable", "ALTER TABLE t ADD COLUMN email TEXT NOT NULL;")["nullability_matches_request"]
+assert _ok34("add column email TEXT not null", "ALTER TABLE t ADD COLUMN email TEXT\n  NOT NULL;")["nullability_matches_request"]  # split across lines
+assert _ok34("add column email TEXT not null", "DO $$ BEGIN ALTER TABLE t ADD COLUMN email TEXT NOT NULL; END $$;")["nullability_matches_request"]
+assert _ok34("add column qty INTEGER", "ALTER TABLE t ADD COLUMN qty INT;", cols=("qty",))["data_type_propagated_to_sql"]
+assert not _ok34("add column email TEXT not null", "ALTER TABLE (( garbage")["nullability_matches_request"]
+assert not _ok34("x", "", plan={"plan_steps": ["a"]})["plan_sections_populated"]
+assert not _ok34("add column email TEXT not null", None)["nullability_matches_request"]  # None SQL fails, no crash
+assert not _ok34("x", "  ")["sql_not_empty"]
+assert not _ok34("add email", "ALTER TABLE t ADD COLUMN email_verified BOOL;")["sql_references_columns"]
+assert not _ok34("add email", "ALTER TABLE t ADD COLUMN email TEXT;", table="users")["sql_references_target_table"]
+assert _ok34("add email", "ALTER TABLE app.users ADD COLUMN email TEXT;", table="users")["sql_references_target_table"]
+assert not _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TEXT;")["sql_has_required_statements"]
+assert _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TEXT;\nUPDATE t SET email = 'x';")["sql_has_required_statements"]
+assert _ok34("add email with an index", "ALTER\n TABLE t ADD COLUMN email TEXT;\nCREATE\n  INDEX ix ON t (email);")["sql_has_required_statements"]
+assert _ok34("update the email column type", "ALTER TABLE t ALTER COLUMN email TYPE TEXT;")["sql_has_required_statements"]  # "update" alone needs no UPDATE
 print("ok")

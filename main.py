@@ -2,7 +2,7 @@ import json
 import os
 import sys
 
-from agents import FileSearchTool
+from agents import FileSearchTool, trace
 
 from schemaflow import (
     AGENTS_SDK_VERSION,
@@ -22,6 +22,8 @@ from schemaflow import (
     run_schemaflow_json_agent,
     run_schemaflow_text_agent,
     run_stages_1_2_guardrails,
+    run_stages_3_4_guardrails,
+    trace_function_result,
 )
 
 
@@ -168,9 +170,9 @@ def main():
     pretty(impact_json)
 
     print("\n" + "=" * 60)
-    passed, checks = run_stages_1_2_guardrails(change_json, impact_json)
-    print(f"Stages 1-2 Output Guardrails: {'PASS' if passed else 'FAIL'}")
-    for c in checks:
+    passed_12, checks_12 = run_stages_1_2_guardrails(change_json, impact_json)
+    print(f"Stages 1-2 Output Guardrails: {'PASS' if passed_12 else 'FAIL'}")
+    for c in checks_12:
         print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
 
     # =============================================================
@@ -197,7 +199,34 @@ def main():
     sql_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "PLAN_JSON:\n" + json.dumps(plan_json, ensure_ascii=False)])
     sql_text, sql_agent_result = run_schemaflow_text_agent(name="SchemaFlow SQL Agent", instructions=SQL_SYSTEM, prompt=sql_user, workflow_name="SchemaFlow Stage 4 SQL Generation", metadata={"stage": "sql_generation"})
     print(sql_text[:5000])
+
+    print("\n" + "=" * 60)
+    passed_34, checks_34 = run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text)
+    print(f"Stages 3-4 Output Guardrails: {'PASS' if passed_34 else 'FAIL'}")
+    for c in checks_34:
+        print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
+
+    # =============================================================
+    # Final Bundle
+    # =============================================================
+    validation = {
+        "valid": passed_12 and passed_34,
+        "issues": [f"{c['name']}: {c['detail']}" for c in checks_12 + checks_34 if not c["ok"]],
+        "checks": {"stages_1_2": checks_12, "stages_3_4": checks_34},
+    }
+    with trace("SchemaFlow Final Bundle", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "final_bundle"}):
+        bundle = {
+            "summary": {"impact_risks": impact_json.get("risks", []), "rag_hits": len(rag_file_search_results)},
+            "rag": {"vector_store_id": rag_vector_store_id, "file_search_results": rag_file_search_results},
+            "change_json": change_json,
+            "impact_json": impact_json,
+            "plan": plan_json,
+            "sql": sql_text,
+            "validation": validation,
+        }
+        trace_function_result("Final bundle assembled", output_obj=bundle)
     flush_traces()
+    pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": validation["valid"], "issues": validation["issues"]})
 
 
 if __name__ == "__main__":

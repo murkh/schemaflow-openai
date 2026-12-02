@@ -9,7 +9,7 @@ from .config import (
     client,
 )
 from .file_search import agent_file_search_results, create_pdf_vector_store
-from .guardrails import run_stages_1_2_guardrails, stages_1_2_checks
+from .guardrails import run_stages_1_2_guardrails, run_stages_3_4_guardrails, stages_1_2_checks, stages_3_4_checks
 from .models import (
     CHANGE_OUTPUT_SCHEMA,
     IMPACT_OUTPUT_SCHEMA,

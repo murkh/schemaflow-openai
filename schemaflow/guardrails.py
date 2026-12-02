@@ -1,4 +1,9 @@
+import logging
+import re
+
+import sqlglot
 from agents import guardrail_span, trace
+from sqlglot import exp
 
 from .config import SCHEMAFLOW_TRACE_GROUP_ID
 from .tracing import flush_traces, trace_function_result
@@ -33,13 +38,119 @@ def stages_1_2_checks(change_json, impact_json):
     ]
 
 
-def run_stages_1_2_guardrails(change_json, impact_json):
-    with trace("SchemaFlow Stages 1-2 Guardrails", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "stages_1_2_guardrails"}):
-        checks = stages_1_2_checks(change_json, impact_json)
+_DTYPE_RE = re.compile(
+    r"\b(?:add\s+(?:column\s+)?\w+\s+|column\s+\w+\s+)"
+    r"((?:var)?char\s*\([^)]*\)|text|integer|int|bigint|boolean|date|timestamp"
+    r"|numeric\s*\([^)]*\)|decimal\s*\([^)]*\)|float|double)(?!\w)",
+    re.I,
+)
+
+
+logging.getLogger("sqlglot").setLevel(logging.ERROR)  # silence "falling back to Command" warnings for DO blocks
+
+
+def _column_facts(sql):
+    """(column, DataType|None, not_null True/False/None) for every column def / ALTER COLUMN in the Postgres script."""
+    stmts = []
+    for s in sqlglot.parse(sql, read="postgres"):
+        if isinstance(s, exp.Command):
+            # DO $$ ... $$ bodies are opaque to sqlglot; parse the table DDL inside them.
+            for frag in re.findall(r"(?is)\b(?:alter|create)\s+table\b[^;]*", s.sql(dialect="postgres")):
+                stmts += sqlglot.parse(frag, read="postgres")
+        elif s is not None:
+            stmts.append(s)
+    facts = []
+    for s in stmts:
+        for c in s.find_all(exp.ColumnDef):
+            nn = None
+            for k in c.args.get("constraints") or []:
+                if isinstance(k.kind, exp.NotNullColumnConstraint):
+                    nn = not k.kind.args.get("allow_null")
+            facts.append((c.name.lower(), c.args.get("kind"), nn))
+        for a in s.find_all(exp.AlterColumn):
+            allow_null = a.args.get("allow_null")
+            facts.append((a.name.lower(), a.args.get("dtype"), None if allow_null is None else not allow_null))
+    return facts
+
+
+def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
+    text = change_text or ""
+    sql = sql_text or ""
+    checks = []
+
+    def check(name, ok, detail):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    plan = plan_json if isinstance(plan_json, dict) else {}
+    missing = [k for k in ["plan_steps", "prechecks", "postchecks", "rollback"] if not plan.get(k)]
+    check("plan_sections_populated", not missing, "all four populated" if not missing else f"empty: {missing}")
+
+    cols = []
+    for op in ((change_json.get("operations") if isinstance(change_json, dict) else None) or []):
+        details = op.get("details") if isinstance(op, dict) else None
+        if isinstance(details, dict):
+            cols += [v.strip().lower() for k in ("column", "column_name", "name") if isinstance(v := details.get(k), str) and v.strip()]
+    try:
+        facts = [f for f in _column_facts(sql) if f[0] in cols]
+        parse_error = None
+    except sqlglot.errors.SqlglotError as e:
+        facts, parse_error = [], f"SQL parse error: {str(e)[:200]}"
+
+    m = _DTYPE_RE.search(text)
+    if not m:
+        check("data_type_propagated_to_sql", True, "no data type referenced in change request (skipped)")
+    else:
+        dtype = " ".join(m.group(1).upper().split())
+        wanted = exp.DataType.build(dtype, dialect="postgres")
+        ok = any(kind == wanted for _, kind, _ in facts)
+        check("data_type_propagated_to_sql", ok, parse_error or f"expected {wanted.sql('postgres')} on columns {cols}")
+
+    not_null = [f for f in facts if f[2] is True]
+    nullable = [f for f in facts if f[2] is False]
+    if re.search(r"\bnot\s+null(?:able)?\b|\bnon-?nullable\b", text, re.I):
+        ok = bool(not_null) and not nullable
+        check("nullability_matches_request", ok, parse_error or f"request: NOT NULL; {len(not_null)} NOT NULL / {len(nullable)} NULL def(s) for {cols}")
+    elif re.search(r"\bnullable\b", text, re.I):
+        ok = bool(facts) and not not_null
+        check("nullability_matches_request", ok, parse_error or f"request: nullable; {len(facts)} def(s), {len(not_null)} NOT NULL for {cols}")
+    else:
+        check("nullability_matches_request", True, "no explicit nullability requested (skipped)")
+
+    def in_sql(name):
+        return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sql, re.I)
+
+    check("sql_not_empty", sql.strip(), f"{len(sql.strip())} chars")
+    table = ((change_json.get("target_table") if isinstance(change_json, dict) else None) or "").strip()
+    if not table:
+        check("sql_references_target_table", True, "no target table in change request (skipped)")
+    else:
+        check("sql_references_target_table", in_sql(table), f"expected {table}")
+    missing_cols = [c for c in dict.fromkeys(cols) if not in_sql(c)]
+    check("sql_references_columns", not missing_cols, f"missing: {missing_cols}" if missing_cols else f"all present: {cols}")
+    required = {"ALTER TABLE": r"\balter\s+table\b"}
+    if re.search(r"\b(?:backfill|source\s+it\s+from)\b", text, re.I):
+        required["UPDATE"] = r"\bupdate\b"
+    if re.search(r"\bindex\b", text, re.I):
+        required["CREATE INDEX"] = r"\bcreate\s+(?:unique\s+)?index\b"
+    missing_kw = [k for k, rx in required.items() if not re.search(rx, sql, re.I)]
+    check("sql_has_required_statements", not missing_kw, f"missing: {missing_kw}" if missing_kw else f"all present: {list(required)}")
+    return checks
+
+
+def _run_guardrails(label, stage, checks):
+    with trace(f"SchemaFlow {label} Guardrails", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": stage}):
         for c in checks:
             with guardrail_span(c["name"], triggered=not c["ok"]):
                 trace_function_result(c["name"] + " detail", output_obj={"ok": c["ok"], "detail": c["detail"]})
         passed = all(c["ok"] for c in checks)
-        trace_function_result("Stages 1-2 guardrails summary", output_obj={"passed": passed, "checks": checks})
+        trace_function_result(f"{label} guardrails summary", output_obj={"passed": passed, "checks": checks})
     flush_traces()
     return passed, checks
+
+
+def run_stages_1_2_guardrails(change_json, impact_json):
+    return _run_guardrails("Stages 1-2", "stages_1_2_guardrails", stages_1_2_checks(change_json, impact_json))
+
+
+def run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text):
+    return _run_guardrails("Stages 3-4", "stages_3_4_guardrails", stages_3_4_checks(change_text, change_json, plan_json, sql_text))
