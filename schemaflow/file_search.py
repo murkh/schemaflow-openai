@@ -1,4 +1,52 @@
+from datetime import datetime, timezone
+from pathlib import Path
+
+from agents import custom_span, trace
+
+from .config import SCHEMAFLOW_TRACE_GROUP_ID, client
 from .serialization import _model_dump
+from .tracing import flush_traces, trace_function_result
+
+
+def create_pdf_vector_store(pdf_path):
+    pdf_path = Path(pdf_path).expanduser().resolve()
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+    if pdf_path.suffix.lower() != ".pdf":
+        raise ValueError(f"Expected a PDF file, got: {pdf_path}")
+    with trace(
+        "SchemaFlow PDF Vector Store",
+        group_id=SCHEMAFLOW_TRACE_GROUP_ID,
+        metadata={"step": "pdf_vector_store", "pdf_path": str(pdf_path)},
+    ):
+        with custom_span("Create vector store", {"pdf_path": str(pdf_path)}):
+            vector_store = client.vector_stores.create(
+                name="schemaflow-"
+                + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+                expires_after={"anchor": "last_active_at", "days": 1},
+            )
+        with custom_span(
+            "Upload PDF to vector store",
+            {"vector_store_id": vector_store.id, "pdf_path": str(pdf_path)},
+        ):
+            with pdf_path.open("rb") as handle:
+                vector_store_file = client.vector_stores.files.upload_and_poll(
+                    vector_store_id=vector_store.id, file=handle
+                )
+        trace_function_result(
+            "PDF vector store ready",
+            input_obj={"pdf_path": str(pdf_path)},
+            output_obj={
+                "vector_store_id": vector_store.id,
+                "status": vector_store_file.status,
+            },
+        )
+    flush_traces()
+    if vector_store_file.status != "completed":
+        raise RuntimeError(
+            f"PDF indexing failed ({vector_store_file.status}): {vector_store_file.last_error}"
+        )
+    return vector_store, vector_store_file
 
 
 def _collect_file_search_results(value):

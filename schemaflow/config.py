@@ -21,6 +21,7 @@ os.environ["OPENAI_API_KEY"] = _clean_openai_api_key(os.getenv("OPENAI_API_KEY")
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
 RAG_VECTOR_STORE_ID = os.getenv("SCHEMAFLOW_VECTOR_STORE_ID") or None
+PDF_PATH = os.getenv("SCHEMAFLOW_PDF_PATH") or None
 RAG_MAX_RESULTS = int(os.getenv("RAG_MAX_RESULTS", "5"))
 TRACE_INCLUDE_SENSITIVE_DATA = os.getenv(
     "OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "false"

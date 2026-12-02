@@ -9,14 +9,17 @@ from schemaflow import (
     CHANGE_OUTPUT_SCHEMA,
     IMPACT_OUTPUT_SCHEMA,
     MODEL,
+    PDF_PATH,
     RAG_MAX_RESULTS,
     RAG_VECTOR_STORE_ID,
     SCHEMAFLOW_TRACE_GROUP_ID,
     TRACE_INCLUDE_SENSITIVE_DATA,
     agent_file_search_results,
+    create_pdf_vector_store,
     flush_traces,
     pretty,
     run_schemaflow_json_agent,
+    run_stages_1_2_guardrails,
 )
 
 
@@ -73,7 +76,17 @@ def main():
         change_text = sys.stdin.read()
     if not change_text.strip():
         raise SystemExit("Change request text required: pass a file path or pipe via stdin")
-    rag_vector_store_id = RAG_VECTOR_STORE_ID
+    if PDF_PATH and RAG_VECTOR_STORE_ID:
+        raise SystemExit("Set only one of SCHEMAFLOW_PDF_PATH or SCHEMAFLOW_VECTOR_STORE_ID")
+    if PDF_PATH:
+        rag_vector_store, rag_vector_store_file = create_pdf_vector_store(PDF_PATH)
+        rag_vector_store_id = rag_vector_store.id
+        print("Created vector store:", rag_vector_store_id)
+        print("Uploaded PDF status:", rag_vector_store_file.status)
+    else:
+        rag_vector_store_id = RAG_VECTOR_STORE_ID
+        if not rag_vector_store_id:
+            print("No PDF configured (SCHEMAFLOW_PDF_PATH); running without RAG.")
 
     # =============================================================
     # Stage 1 - Parse Change Request
@@ -120,6 +133,12 @@ def main():
         impact_json.setdefault("risks", [])
         impact_json.setdefault("assumptions", [])
     pretty(impact_json)
+
+    print("\n" + "=" * 60)
+    passed, checks = run_stages_1_2_guardrails(change_json, impact_json)
+    print(f"Stages 1-2 Output Guardrails: {'PASS' if passed else 'FAIL'}")
+    for c in checks:
+        print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
     flush_traces()
 
 
