@@ -1,5 +1,6 @@
 from .config import (
     AGENTS_SDK_VERSION,
+    DELETE_VECTOR_STORE_AFTER_RUN,
     MODEL,
     PDF_PATH,
     RAG_MAX_RESULTS,
@@ -11,7 +12,9 @@ from .config import (
 from .file_search import agent_file_search_results, create_pdf_vector_store
 from .guardrails import (
     post_artifact_checks,
+    pre_promptfoo_checks,
     run_post_artifact_guardrails,
+    run_pre_promptfoo_guardrails,
     run_stages_1_2_guardrails,
     run_stages_3_4_guardrails,
     stages_1_2_checks,

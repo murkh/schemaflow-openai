@@ -28,6 +28,9 @@ RAG_MAX_RESULTS = int(os.getenv("RAG_MAX_RESULTS", "5"))
 TRACE_INCLUDE_SENSITIVE_DATA = os.getenv(
     "OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "false"
 ).lower() in {"1", "true", "yes", "on"}
+DELETE_VECTOR_STORE_AFTER_RUN = os.getenv(
+    "SCHEMAFLOW_DELETE_VECTOR_STORE_AFTER_RUN", "false"
+).lower() in {"1", "true", "yes", "on"}
 os.environ["OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA"] = (
     "true" if TRACE_INCLUDE_SENSITIVE_DATA else "false"
 )

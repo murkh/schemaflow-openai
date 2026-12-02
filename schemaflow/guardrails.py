@@ -173,3 +173,25 @@ def post_artifact_checks(out_path, bundle):
 
 def run_post_artifact_guardrails(out_path, bundle):
     return _run_guardrails("Post-Artifact", "post_artifact_guardrails", post_artifact_checks(out_path, bundle))
+
+
+def pre_promptfoo_checks(change_text, bundle, stages_1_2_passed, stages_3_4_passed, post_artifact_passed):
+    validation = bundle.get("validation") or {}
+    checks = [
+        {"name": "stage5_validation_passed", "ok": bool(validation.get("valid")), "detail": f"{len(validation.get('issues', []))} issue(s) recorded"},
+        {"name": "stages_1_2_guardrails_passed", "ok": bool(stages_1_2_passed), "detail": "from Stages 1-2 Output Guardrails"},
+        {"name": "stages_3_4_guardrails_passed", "ok": bool(stages_3_4_passed), "detail": "from Stages 3-4 Output Guardrails"},
+        {"name": "post_artifact_sanity_passed", "ok": bool(post_artifact_passed), "detail": "from Post-Artifact Sanity Check"},
+    ]
+    m = re.search(r"\b(?:to|from|in|on)\s+([A-Za-z_][\w$]*)\.([A-Za-z_][\w$]*)", change_text or "", re.I)
+    if m:
+        live = m.group(2).upper()
+        bundled = ((bundle.get("change_json") or {}).get("target_table") or "").upper()
+        checks.append({"name": "change_text_consistent_with_bundle", "ok": live == bundled, "detail": f"live='{live}', bundle='{bundled}'"})
+    else:
+        checks.append({"name": "change_text_consistent_with_bundle", "ok": True, "detail": "no extractable target in change text (skipped)"})
+    return checks
+
+
+def run_pre_promptfoo_guardrails(change_text, bundle, stages_1_2_passed, stages_3_4_passed, post_artifact_passed):
+    return _run_guardrails("Pre-Promptfoo", "pre_promptfoo_guardrails", pre_promptfoo_checks(change_text, bundle, stages_1_2_passed, stages_3_4_passed, post_artifact_passed))

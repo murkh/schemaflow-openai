@@ -89,4 +89,16 @@ with tempfile.TemporaryDirectory() as _d:
     assert _okpa(_p, _b) == {"artifact_file_persisted": True, "artifact_roundtrip_keys_match": False}  # corrupt
     _p.write_text("42", encoding="utf-8")
     assert not _okpa(_p, _b)["artifact_roundtrip_keys_match"]  # non-iterable JSON, no crash
+from schemaflow.guardrails import pre_promptfoo_checks
+
+
+def _okpp(text, target="orders", pa=True):
+    bundle = {"change_json": {"target_table": target}, "validation": {"valid": True, "issues": []}}
+    return {c["name"]: c["ok"] for c in pre_promptfoo_checks(text, bundle, True, True, pa)}
+
+
+assert all(_okpp("add column email to sales.orders").values())
+assert not _okpp("add column email to sales.users")["change_text_consistent_with_bundle"]
+assert _okpp("add email everywhere", target=None)["change_text_consistent_with_bundle"]  # no schema.table, skipped
+assert not _okpp("add column to sales.orders", pa=False)["post_artifact_sanity_passed"]
 print("ok")

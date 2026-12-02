@@ -4,11 +4,12 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agents import FileSearchTool, trace
+from agents import FileSearchTool, custom_span, trace
 
 from schemaflow import (
     AGENTS_SDK_VERSION,
     CHANGE_OUTPUT_SCHEMA,
+    DELETE_VECTOR_STORE_AFTER_RUN,
     IMPACT_OUTPUT_SCHEMA,
     MODEL,
     PDF_PATH,
@@ -18,10 +19,12 @@ from schemaflow import (
     SCHEMAFLOW_TRACE_GROUP_ID,
     TRACE_INCLUDE_SENSITIVE_DATA,
     agent_file_search_results,
+    client,
     create_pdf_vector_store,
     flush_traces,
     pretty,
     run_post_artifact_guardrails,
+    run_pre_promptfoo_guardrails,
     run_schemaflow_json_agent,
     run_schemaflow_text_agent,
     run_stages_1_2_guardrails,
@@ -118,6 +121,7 @@ def main():
         raise SystemExit("Change request text required: pass a file path or pipe via stdin")
     if PDF_PATH and RAG_VECTOR_STORE_ID:
         raise SystemExit("Set only one of SCHEMAFLOW_PDF_PATH or SCHEMAFLOW_VECTOR_STORE_ID")
+    created_vector_store = bool(PDF_PATH)
     if PDF_PATH:
         rag_vector_store, rag_vector_store_file = create_pdf_vector_store(PDF_PATH)
         rag_vector_store_id = rag_vector_store.id
@@ -128,6 +132,25 @@ def main():
         if not rag_vector_store_id:
             print("No PDF configured (SCHEMAFLOW_PDF_PATH); running without RAG.")
 
+    try:
+        run_pipeline(change_text, rag_vector_store_id)
+    finally:
+        # Runs on success or failure. Only deletes stores this run created; a user-supplied SCHEMAFLOW_VECTOR_STORE_ID is never touched.
+        with trace("SchemaFlow Optional Cleanup", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "optional_cleanup", "delete_vector_store_after_run": DELETE_VECTOR_STORE_AFTER_RUN}):
+            if created_vector_store and DELETE_VECTOR_STORE_AFTER_RUN:
+                with custom_span("Delete vector store", {"vector_store_id": rag_vector_store_id}):
+                    client.vector_stores.delete(vector_store_id=rag_vector_store_id)
+                print("Deleted vector store:", rag_vector_store_id)
+            elif created_vector_store:
+                trace_function_result("Vector store retained", output_obj={"vector_store_id": rag_vector_store_id, "expiration": "1 day"})
+                print("Vector store retained with one-day expiration:", rag_vector_store_id)
+            else:
+                trace_function_result("No vector store cleanup", output_obj={"created": False, "vector_store_id": rag_vector_store_id})
+                print("No vector store was created.")
+        flush_traces()
+
+
+def run_pipeline(change_text, rag_vector_store_id):
     # =============================================================
     # Stage 1 - Parse Change Request
     # =============================================================
@@ -244,6 +267,12 @@ def main():
     print(f"Post-Artifact Sanity Check: {'PASS' if passed_pa else 'FAIL'}")
     for c in checks_pa:
         print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
+    passed_pp, checks_pp = run_pre_promptfoo_guardrails(change_text, bundle, passed_12, passed_34, passed_pa)
+    print(f"Pre-Promptfoo Readiness: {'PASS' if passed_pp else 'FAIL'}")
+    for c in checks_pp:
+        print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
+    if not passed_pp:
+        print("\nOne or more readiness checks failed. Promptfoo will likely fail or eval stale state.")
     pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": validation["valid"], "issues": validation["issues"]})
 
 
