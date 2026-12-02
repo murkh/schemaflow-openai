@@ -101,4 +101,43 @@ assert all(_okpp("add column email to sales.orders").values())
 assert not _okpp("add column email to sales.users")["change_text_consistent_with_bundle"]
 assert _okpp("add email everywhere", target=None)["change_text_consistent_with_bundle"]  # no schema.table, skipped
 assert not _okpp("add column to sales.orders", pa=False)["post_artifact_sanity_passed"]
+
+from schemaflow.promptfoo import _node_is_supported
+
+assert [_node_is_supported(v) for v in [(20, 20, 0), (20, 19, 9), (21, 0, 0), (22, 21, 0), (22, 22, 0), (26, 2, 0)]] == [True, False, False, False, True, True]
+from schemaflow.promptfoo import EXTRA_REGRESSION_CASES, build_eval_case, infer_eval_expectations, preflight_eval_case
+
+_e = infer_eval_expectations(EXTRA_REGRESSION_CASES[0]["vars"]["change_text"])
+assert (_e["expected_schema"], _e["expected_table"], _e["expected_added_column"], _e["expected_data_type"]) == ("ODS", "ODS_PLIM_STYLE", "COLOR_CODE", "VARCHAR(10)")
+assert _e["sql_terms"] == ["ODS_PLIM_STYLE", "COLOR_CODE", "VARCHAR(10)", "ALTER TABLE", "UPDATE"]
+assert infer_eval_expectations("add column email TEXT to sales.users")["expected_added_column"] == "EMAIL"
+assert infer_eval_expectations("update the email column type on sales.users")["validation_keywords"] == ["ALTER TABLE"]
+assert all(not preflight_eval_case(c)["errors"] for c in EXTRA_REGRESSION_CASES)
+assert preflight_eval_case(build_eval_case("x", "add a column somewhere please"))["errors"] == ["could not infer target schema/table"]
+assert preflight_eval_case(build_eval_case("x", "add column email TEXT to sales.users", pdf_path="missing.pdf"))["errors"] == ["pdf_path does not exist: missing.pdf"]
+
+from eval import call_api
+
+try:
+    call_api("x", {}, {"vars": {"eval_mode": "bogus"}})
+    raise AssertionError("expected ValueError")
+except ValueError as exc:
+    assert "Unsupported eval_mode" in str(exc)
+from schemaflow.guardrails import promptfoo_assert_checks
+
+
+def _okpf(bundle, **vars_):
+    return {c["name"]: c["ok"] for c in promptfoo_assert_checks(bundle, vars_)}
+
+
+_pb = {"change_json": {"target_schema": "sales", "target_table": '"orders"', "operations": [{"column": "email", "data_type": "varchar", "length": 255}]}}
+_pv = {"eval_mode": "parse_only", "expected_schema": "SALES", "expected_table": "ORDERS", "expected_added_column": "email", "expected_data_type": "VARCHAR(255)"}
+assert all(_okpf(_pb, **_pv).values())  # structural data type match
+assert not _okpf(_pb, **{**_pv, "expected_table": "users"})["target_matches_expected"]
+assert not _okpf(_pb, **{**_pv, "expected_data_type": "VARCHAR(100)"})["expected_data_type"]
+_fb = {**_pb, "impact_json": {"risks": ["r"]}, "sql": "ALTER TABLE sales.orders ADD email VARCHAR(255)", "validation": {"valid": True, "issues": []}}
+assert all(_okpf(_fb, sql_terms_json='["alter table", "add"]').values())
+assert not _okpf(_fb, sql_terms_json='["drop"]')["sql_terms_present"]
+assert not _okpf({**_fb, "validation": {"valid": False, "issues": ["x"]}})["validation_passed"]
+assert not _okpf({**_fb, "impact_json": {"risks": []}})["impact_risks_present"]
 print("ok")

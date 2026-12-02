@@ -42,11 +42,24 @@ def stages_1_2_checks(change_json, impact_json):
 
 
 _DTYPE_RE = re.compile(
-    r"\b(?:add\s+(?:column\s+)?\w+\s+|column\s+\w+\s+)"
-    r"((?:var)?char\s*\([^)]*\)|text|integer|int|bigint|boolean|date|timestamp"
+    r"\b(?:add\s+(?:column\s+)?|column\s+)(?P<col>\w+)\s+"
+    r"(?P<type>(?:var)?char\s*\([^)]*\)|text|integer|int|bigint|boolean|date|timestamp"
     r"|numeric\s*\([^)]*\)|decimal\s*\([^)]*\)|float|double)(?!\w)",
     re.I,
 )
+
+
+_TARGET_RE = re.compile(r"\b(?:to|from|in|on)\s+([A-Za-z_][\w$]*)\.([A-Za-z_][\w$]*)", re.I)
+
+
+def _required_statements(text):
+    """SQL statement kinds the change request demands: {label: regex to find it in SQL}."""
+    required = {"ALTER TABLE": r"\balter\s+table\b"}
+    if re.search(r"\b(?:backfill|source\s+it\s+from)\b", text, re.I):
+        required["UPDATE"] = r"\bupdate\b"
+    if re.search(r"\bindex\b", text, re.I):
+        required["CREATE INDEX"] = r"\bcreate\s+(?:unique\s+)?index\b"
+    return required
 
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)  # silence "falling back to Command" warnings for DO blocks
@@ -103,7 +116,7 @@ def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
     if not m:
         check("data_type_propagated_to_sql", True, "no data type referenced in change request (skipped)")
     else:
-        dtype = " ".join(m.group(1).upper().split())
+        dtype = " ".join(m.group("type").upper().split())
         wanted = exp.DataType.build(dtype, dialect="postgres")
         ok = any(kind == wanted for _, kind, _ in facts)
         check("data_type_propagated_to_sql", ok, parse_error or f"expected {wanted.sql('postgres')} on columns {cols}")
@@ -130,11 +143,7 @@ def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
         check("sql_references_target_table", in_sql(table), f"expected {table}")
     missing_cols = [c for c in dict.fromkeys(cols) if not in_sql(c)]
     check("sql_references_columns", not missing_cols, f"missing: {missing_cols}" if missing_cols else f"all present: {cols}")
-    required = {"ALTER TABLE": r"\balter\s+table\b"}
-    if re.search(r"\b(?:backfill|source\s+it\s+from)\b", text, re.I):
-        required["UPDATE"] = r"\bupdate\b"
-    if re.search(r"\bindex\b", text, re.I):
-        required["CREATE INDEX"] = r"\bcreate\s+(?:unique\s+)?index\b"
+    required = _required_statements(text)
     missing_kw = [k for k, rx in required.items() if not re.search(rx, sql, re.I)]
     check("sql_has_required_statements", not missing_kw, f"missing: {missing_kw}" if missing_kw else f"all present: {list(required)}")
     return checks
@@ -183,7 +192,7 @@ def pre_promptfoo_checks(change_text, bundle, stages_1_2_passed, stages_3_4_pass
         {"name": "stages_3_4_guardrails_passed", "ok": bool(stages_3_4_passed), "detail": "from Stages 3-4 Output Guardrails"},
         {"name": "post_artifact_sanity_passed", "ok": bool(post_artifact_passed), "detail": "from Post-Artifact Sanity Check"},
     ]
-    m = re.search(r"\b(?:to|from|in|on)\s+([A-Za-z_][\w$]*)\.([A-Za-z_][\w$]*)", change_text or "", re.I)
+    m = _TARGET_RE.search(change_text or "")
     if m:
         live = m.group(2).upper()
         bundled = ((bundle.get("change_json") or {}).get("target_table") or "").upper()
@@ -195,3 +204,68 @@ def pre_promptfoo_checks(change_text, bundle, stages_1_2_passed, stages_3_4_pass
 
 def run_pre_promptfoo_guardrails(change_text, bundle, stages_1_2_passed, stages_3_4_passed, post_artifact_passed):
     return _run_guardrails("Pre-Promptfoo", "pre_promptfoo_guardrails", pre_promptfoo_checks(change_text, bundle, stages_1_2_passed, stages_3_4_passed, post_artifact_passed))
+
+
+def _norm(value):
+    return " ".join(str(value or "").upper().replace('"', "").replace("'", "").split())
+
+
+def _json_list(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return [value]
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
+def _data_type_matches(ops_text, expected):
+    compact_ops, compact_exp = re.sub(r"\s+", "", ops_text), re.sub(r"\s+", "", _norm(expected))
+    if compact_exp in compact_ops:
+        return True, "data type matched"
+    m = re.match(r"([A-Z]+)\(?([0-9,]*)\)?", compact_exp)
+    if not m:
+        return False, f"expected parsed data type {expected} in operations"
+    base, size = m.groups()
+    if base not in compact_ops:
+        return False, f"expected parsed data type base {base} in operations"
+    if any(p and p not in compact_ops for p in size.split(",")):
+        return False, f"expected parsed data type size {size} in operations"
+    return True, "data type matched structurally"
+
+
+def promptfoo_assert_checks(bundle, vars_):
+    change = bundle.get("change_json") or {}
+    operations = change.get("operations") or []
+    ops_text = _norm(json.dumps(operations, ensure_ascii=False))
+    exp_schema, exp_table = vars_.get("expected_schema"), vars_.get("expected_table")
+    if exp_schema and exp_table:
+        actual, expected = f"{_norm(change.get('target_schema'))}.{_norm(change.get('target_table'))}", f"{_norm(exp_schema)}.{_norm(exp_table)}"
+        target = (actual == expected, f"expected target {expected}, got {actual}")
+    else:
+        target = (True, "target expectation not configured")
+    checks = [
+        {"name": "target_matches_expected", "ok": target[0], "detail": target[1]},
+        {"name": "parsed_operation_present", "ok": isinstance(operations, list) and len(operations) > 0, "detail": "expected at least one parsed operation"},
+    ]
+    if vars_.get("eval_mode", "full_flow") == "parse_only":
+        col = vars_.get("expected_added_column")
+        ok, detail = (_norm(col) in ops_text, f"expected parsed added column {_norm(col)} in operations") if col else (True, "added column expectation not configured")
+        checks.append({"name": "expected_added_column", "ok": ok, "detail": detail})
+        dtype = vars_.get("expected_data_type")
+        ok, detail = _data_type_matches(ops_text, dtype) if dtype else (True, "data type expectation not configured")
+        checks.append({"name": "expected_data_type", "ok": ok, "detail": detail})
+    else:
+        risks = (bundle.get("impact_json") or {}).get("risks") or []
+        sql = (bundle.get("sql") or bundle.get("sql_text") or "").lower()
+        missing = [t for t in _json_list(vars_.get("sql_terms_json")) if str(t).lower() not in sql]
+        validation = bundle.get("validation") or {}
+        checks += [
+            {"name": "impact_risks_present", "ok": isinstance(risks, list) and len(risks) > 0, "detail": "expected at least one impact risk"},
+            {"name": "sql_terms_present", "ok": not missing, "detail": "missing SQL terms: " + ", ".join(map(str, missing))},
+            {"name": "validation_passed", "ok": bool(validation.get("valid")), "detail": "validation issues: " + "; ".join(map(str, validation.get("issues") or []))},
+        ]
+    return checks
