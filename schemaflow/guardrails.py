@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 
@@ -156,3 +157,19 @@ def run_stages_1_2_guardrails(change_json, impact_json):
 
 def run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text):
     return _run_guardrails("Stages 3-4", "stages_3_4_guardrails", stages_3_4_checks(change_text, change_json, plan_json, sql_text))
+
+
+def post_artifact_checks(out_path, bundle):
+    size = out_path.stat().st_size if out_path.exists() else 0
+    checks = [{"name": "artifact_file_persisted", "ok": size > 0, "detail": f"{size} bytes"}]
+    try:
+        disk_keys = set(json.loads(out_path.read_text(encoding="utf-8")))
+        ok, detail = disk_keys == set(bundle), f"disk_keys={sorted(disk_keys)}"
+    except (OSError, ValueError, TypeError) as exc:
+        ok, detail = False, f"{type(exc).__name__}: {exc}"
+    checks.append({"name": "artifact_roundtrip_keys_match", "ok": ok, "detail": detail})
+    return checks
+
+
+def run_post_artifact_guardrails(out_path, bundle):
+    return _run_guardrails("Post-Artifact", "post_artifact_guardrails", post_artifact_checks(out_path, bundle))

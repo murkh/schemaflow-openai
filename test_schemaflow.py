@@ -67,4 +67,26 @@ assert not _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TE
 assert _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TEXT;\nUPDATE t SET email = 'x';")["sql_has_required_statements"]
 assert _ok34("add email with an index", "ALTER\n TABLE t ADD COLUMN email TEXT;\nCREATE\n  INDEX ix ON t (email);")["sql_has_required_statements"]
 assert _ok34("update the email column type", "ALTER TABLE t ALTER COLUMN email TYPE TEXT;")["sql_has_required_statements"]  # "update" alone needs no UPDATE
+import json
+import tempfile
+from pathlib import Path
+
+from schemaflow.guardrails import post_artifact_checks
+
+
+def _okpa(path, bundle):
+    return {c["name"]: c["ok"] for c in post_artifact_checks(path, bundle)}
+
+
+with tempfile.TemporaryDirectory() as _d:
+    _p = Path(_d) / "run.json"
+    _b = {"sql": "x", "plan": {}}
+    assert _okpa(_p, _b) == {"artifact_file_persisted": False, "artifact_roundtrip_keys_match": False}  # missing
+    _p.write_text(json.dumps(_b), encoding="utf-8")
+    assert _okpa(_p, _b) == {"artifact_file_persisted": True, "artifact_roundtrip_keys_match": True}
+    assert not _okpa(_p, {**_b, "extra": 1})["artifact_roundtrip_keys_match"]
+    _p.write_text("{ not json", encoding="utf-8")
+    assert _okpa(_p, _b) == {"artifact_file_persisted": True, "artifact_roundtrip_keys_match": False}  # corrupt
+    _p.write_text("42", encoding="utf-8")
+    assert not _okpa(_p, _b)["artifact_roundtrip_keys_match"]  # non-iterable JSON, no crash
 print("ok")

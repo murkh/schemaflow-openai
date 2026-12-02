@@ -21,6 +21,7 @@ from schemaflow import (
     create_pdf_vector_store,
     flush_traces,
     pretty,
+    run_post_artifact_guardrails,
     run_schemaflow_json_agent,
     run_schemaflow_text_agent,
     run_stages_1_2_guardrails,
@@ -239,6 +240,10 @@ def main():
         trace_function_result("Run artifact saved", input_obj={"bundle_keys": sorted(bundle.keys())}, output_obj={"path": str(out_path.resolve()), "bytes": out_path.stat().st_size})
     flush_traces()
     print("Saved artifact:", out_path.resolve())
+    passed_pa, checks_pa = run_post_artifact_guardrails(out_path, bundle)
+    print(f"Post-Artifact Sanity Check: {'PASS' if passed_pa else 'FAIL'}")
+    for c in checks_pa:
+        print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
     pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": validation["valid"], "issues": validation["issues"]})
 
 
