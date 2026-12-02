@@ -19,6 +19,10 @@ def _clean_openai_api_key(value):
 
 
 os.environ["OPENAI_API_KEY"] = _clean_openai_api_key(os.getenv("OPENAI_API_KEY"))
+PG_DSN = os.getenv("SCHEMAFLOW_PG_DSN") or None
+DRYRUN_DSN = os.getenv("SCHEMAFLOW_DRYRUN_DSN") or None  # separate from PG_DSN: dry-runs execute DDL, so point this at non-prod
+SQL_TEMPLATE_PATH = os.getenv("SCHEMAFLOW_SQL_TEMPLATE_PATH") or None
+ENVIRONMENTS = [e.strip() for e in os.getenv("SCHEMAFLOW_ENVIRONMENTS", "dev,staging,prod").split(",") if e.strip()]
 
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")

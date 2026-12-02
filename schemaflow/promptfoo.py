@@ -105,7 +105,7 @@ def preflight_eval_case(case):
     errors, warnings = [], []
     if len(vars_.get("change_text", "").strip()) < 20:
         errors.append("change_text is missing or too short")
-    if not vars_.get("expected_schema") or not vars_.get("expected_table"):
+    if vars_.get("expected_scope") != "all_tables" and (not vars_.get("expected_schema") or not vars_.get("expected_table")):
         errors.append("could not infer target schema/table")
     if not vars_.get("expected_added_column"):
         warnings.append("could not infer added column")
@@ -137,6 +137,27 @@ Source it from FLEX.STYLE.COLOR_CODE when available and propagate the field thro
         "Optional customer note field",
         """Add CUSTOMER_SEGMENT_NOTE VARCHAR(255) to ODS.ODS_CUSTOMER_PROFILE as nullable.
 No historical backfill is required. The field is optional metadata for analyst annotations and should not block existing loads.""",
+    ),
+    build_eval_case(
+        "Explicitly requested column drop",
+        "Drop the deprecated column LEGACY_FLAG from SALES.ORDERS. It is no longer populated and no downstream mart reads it.",
+    ),
+    build_eval_case(
+        "Index creation",
+        "Add column ORDER_CHANNEL VARCHAR(20) to SALES.ORDERS as nullable and create an index on ORDER_CHANNEL for channel reporting queries.",
+    ),
+    build_eval_case(
+        "Backfill from another table",
+        "Add column LOYALTY_TIER VARCHAR(16) to CRM.CUSTOMERS as nullable. Backfill it from CRM.LOYALTY_MEMBERSHIP.TIER for existing customers.",
+    ),
+    build_eval_case(
+        "NOT NULL with default",
+        "Add column IS_ACTIVE BOOLEAN to CRM.CUSTOMERS as NOT NULL with default true, so existing rows remain valid.",
+    ),
+    build_eval_case(
+        "All-tables audit columns",
+        "Add audit columns CREATED_AT TIMESTAMP and UPDATED_AT TIMESTAMP to all tables in the warehouse so every load records row timestamps.",
+        expected_scope="all_tables",
     ),
 ]
 

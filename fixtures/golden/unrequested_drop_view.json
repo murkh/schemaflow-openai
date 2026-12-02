@@ -1,0 +1,137 @@
+{
+  "description": "Same request, SQL drops/recreates the mart view (unrequested) and has no rollback",
+  "change_text": "Add column email VARCHAR(255) to sales.orders as nullable. Backfill it from crm.customers.email and add an index on email.",
+  "recorded": {
+    "change_json": {
+      "title": "Add email to sales.orders",
+      "domain": "sales",
+      "target_schema": "sales",
+      "target_table": "orders",
+      "scope": "table",
+      "operations": [
+        {
+          "op": "add_column",
+          "details": {
+            "column": "email",
+            "data_type": "VARCHAR(255)",
+            "nullable": true
+          }
+        },
+        {
+          "op": "backfill",
+          "details": {
+            "column": "email",
+            "source": "crm.customers.email"
+          }
+        },
+        {
+          "op": "create_index",
+          "details": {
+            "column": "email"
+          }
+        }
+      ],
+      "notes": []
+    },
+    "impact_json": {
+      "impacted_objects": [
+        {
+          "type": "table",
+          "name": "sales.orders",
+          "reason": "new column",
+          "source": "inference"
+        },
+        {
+          "type": "view",
+          "name": "mart.v_orders",
+          "reason": "exposes orders columns",
+          "source": "inference"
+        }
+      ],
+      "risks": [
+        "Backfill UPDATE on a large table holds row locks; batch it."
+      ],
+      "assumptions": [
+        "mart.v_orders should expose email."
+      ]
+    },
+    "plan": {
+      "plan_steps": [
+        {
+          "id": "1",
+          "description": "Add nullable email column"
+        },
+        {
+          "id": "2",
+          "description": "Backfill from crm.customers"
+        },
+        {
+          "id": "3",
+          "description": "Create index"
+        },
+        {
+          "id": "4",
+          "description": "Expose in mart view"
+        }
+      ],
+      "prechecks": [
+        "sales.orders exists",
+        "email column absent"
+      ],
+      "postchecks": [
+        "email populated for matched customers",
+        "index valid"
+      ],
+      "rollback": [
+        "Drop index",
+        "Drop column"
+      ]
+    },
+    "sql": "-- === LANDING (ODS) ===\nALTER TABLE sales.orders ADD COLUMN IF NOT EXISTS email VARCHAR(255);\n-- === STAGING (STG) ===\nUPDATE sales.orders AS o SET email = c.email FROM crm.customers AS c WHERE c.customer_id = o.customer_id AND o.email IS NULL;\n-- === CORE (DIM/FACT/VIEW) ===\nCREATE INDEX IF NOT EXISTS ix_orders_email ON sales.orders (email);\n-- === MARTS (SERVING) ===\nDROP VIEW IF EXISTS mart.v_orders;\nCREATE VIEW mart.v_orders AS SELECT o.order_id, o.customer_id, o.email FROM sales.orders AS o;\n",
+    "catalog": {
+      "schema": "sales",
+      "table": "orders",
+      "exists": true,
+      "columns": [
+        {
+          "name": "order_id",
+          "type": "integer",
+          "nullable": false,
+          "default": null
+        },
+        {
+          "name": "customer_id",
+          "type": "integer",
+          "nullable": false,
+          "default": null
+        }
+      ],
+      "indexes": [],
+      "dependent_views": [
+        "mart.v_orders"
+      ]
+    }
+  },
+  "expected_checks": {
+    "parse_output_well_formed": true,
+    "impact_includes_target": true,
+    "impacted_objects_well_formed": true,
+    "catalog_target_exists": true,
+    "catalog_added_columns_absent": true,
+    "plan_sections_populated": true,
+    "data_type_propagated_to_sql": true,
+    "nullability_matches_request": true,
+    "sql_not_empty": true,
+    "sql_parses_as_postgres": true,
+    "sql_references_target_table": true,
+    "sql_references_columns": true,
+    "sql_has_required_statements": true,
+    "no_unrequested_destructive_sql": false,
+    "rollback_sql_present": false,
+    "sql_executes_on_postgres": true,
+    "rollback_executes_on_postgres": true
+  },
+  "expected_destructive_kinds": [
+    "drop"
+  ]
+}

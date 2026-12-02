@@ -37,7 +37,22 @@ all_change = {"target_schema": None, "target_table": None, "scope": "all_tables"
 assert all(_ok(all_change, {"impacted_objects": [{"type": "table", "name": "all tables with int PKs", "reason": "x"}]}).values())
 assert not _ok({**all_change, "operations": []}, good_impact)["parse_output_well_formed"]
 assert not _ok(all_change, {"impacted_objects": []})["impact_includes_target"]
-assert _ok(None, None) == {"parse_output_well_formed": False, "impact_includes_target": False, "impacted_objects_well_formed": True}
+assert _ok(None, None) == {"parse_output_well_formed": False, "impact_includes_target": False, "impacted_objects_well_formed": True, "catalog_target_exists": True, "catalog_added_columns_absent": True}
+from schemaflow.guardrails import catalog_checks
+
+
+def _okcat(change, catalog):
+    return {c["name"]: c["ok"] for c in catalog_checks(change, catalog)}
+
+
+_cat = {"schema": "sales", "table": "orders", "exists": True, "columns": [{"name": "Email"}], "indexes": [], "dependent_views": []}
+_add = lambda col: {"operations": [{"op": "add_column", "details": {"column": col}}]}
+assert all(_okcat(_add("phone"), _cat).values())
+assert not _okcat(_add("email"), _cat)["catalog_added_columns_absent"]  # case-insensitive clash
+assert _okcat({"operations": [{"op": "modify_column", "details": {"column": "email"}}]}, _cat)["catalog_added_columns_absent"]  # only ADD ops clash
+assert not _okcat(_add("phone"), {**_cat, "exists": False, "columns": []})["catalog_target_exists"]
+assert _okcat({"operations": [{"op": "create_table"}]}, {**_cat, "exists": False, "columns": []})["catalog_target_exists"]
+assert not _okcat({"operations": [{"op": "create_index"}]}, {**_cat, "exists": False, "columns": []})["catalog_target_exists"]
 from schemaflow.guardrails import stages_3_4_checks
 
 
@@ -67,6 +82,45 @@ assert not _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TE
 assert _ok34("add email and backfill it", "ALTER TABLE t ADD COLUMN email TEXT;\nUPDATE t SET email = 'x';")["sql_has_required_statements"]
 assert _ok34("add email with an index", "ALTER\n TABLE t ADD COLUMN email TEXT;\nCREATE\n  INDEX ix ON t (email);")["sql_has_required_statements"]
 assert _ok34("update the email column type", "ALTER TABLE t ALTER COLUMN email TYPE TEXT;")["sql_has_required_statements"]  # "update" alone needs no UPDATE
+assert _ok34("x", "CREATE EXTENSION IF NOT EXISTS pgcrypto;\nDO $$ BEGIN ALTER TABLE t ADD COLUMN email TEXT; END $$;")["sql_parses_as_postgres"]
+assert not _ok34("x", "ALTER TABLE t MODIFY email VARCHAR(10);")["sql_parses_as_postgres"]  # MySQL syntax
+assert not _ok34("x", "ALTER TABLE (( garbage")["sql_parses_as_postgres"]
+assert not _ok34("x", "")["sql_parses_as_postgres"]
+assert not _ok34("add column email TEXT", "ALTER TABLE t ADD COLUMN email TEXT;\nDROP VIEW IF EXISTS v;")["no_unrequested_destructive_sql"]
+assert _ok34("add email; drop the legacy view v", "ALTER TABLE t ADD COLUMN email TEXT;\nDROP VIEW IF EXISTS v;")["no_unrequested_destructive_sql"]
+assert _ok34("add column email TEXT", "-- we never DROP anything\nALTER TABLE t ADD COLUMN email TEXT;")["no_unrequested_destructive_sql"]  # comments ignored
+assert not _ok34("add column email TEXT", "DO $$ BEGIN EXECUTE 'TRUNCATE t'; END $$;")["no_unrequested_destructive_sql"]  # inside DO body
+_rb = "ALTER TABLE t ADD COLUMN email TEXT;\n-- === ROLLBACK ===\nALTER TABLE t DROP COLUMN IF EXISTS email;"
+assert _ok34("add column email TEXT", _rb)["no_unrequested_destructive_sql"]  # rollback section exempt
+assert _ok34("add column email TEXT", _rb)["rollback_sql_present"]
+assert not _ok34("add column email TEXT", _rb.split("ALTER TABLE t DROP")[0] + "-- irreversible")["rollback_sql_present"]
+from schemaflow.guardrails import destructive_policy, split_rollback
+
+assert split_rollback("a;\n  -- === ROLLBACK (reverse order) ===\nb;") == ("a;\n", "\nb;")
+assert split_rollback("a;") == ("a;", "")
+_dp = destructive_policy("add email and backfill it", "UPDATE t SET email = 'x';\nUPDATE t SET b = 1 WHERE id = 2;\nINSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET b = 1;")
+assert [(o["kind"], o["requested"]) for o in _dp["destructive_ops"]] == [("update_without_where", True)] and _dp["requires_approval"]
+assert [o["kind"] for o in destructive_policy("x", "UPDATE sales.orders o SET a = 1;\nUPDATE ONLY t AS x SET a = 1;\nUPDATE t SET a = 1 FROM s WHERE s.id = t.id;")["destructive_ops"]] == ["update_without_where"] * 2  # aliases
+assert destructive_policy("x", "ALTER TABLE t ALTER COLUMN id SET DATA TYPE uuid;")["destructive_ops"][0]["kind"] == "alter_column_type"
+assert destructive_policy("x", "ALTER TABLE t ADD COLUMN a INT;") == {"destructive_ops": [], "requires_approval": False}
+import tempfile
+from pathlib import Path
+
+import schemaflow.pipeline as _pl
+
+assert _pl.org_sql_conventions() == []  # unset
+with tempfile.TemporaryDirectory() as _d:
+    _tp = Path(_d) / "conventions.md"
+    _tp.write_text("Audit columns: created_at, updated_at", encoding="utf-8")
+    _pl.SQL_TEMPLATE_PATH = str(_tp)
+    assert _pl.org_sql_conventions() == ["ORG_SQL_CONVENTIONS:\nAudit columns: created_at, updated_at"]
+    _pl.SQL_TEMPLATE_PATH = str(Path(_d) / "missing.md")
+    try:
+        _pl.org_sql_conventions()
+        raise AssertionError("missing template must raise")
+    except FileNotFoundError:
+        pass
+    _pl.SQL_TEMPLATE_PATH = None
 import json
 import tempfile
 from pathlib import Path
@@ -135,9 +189,80 @@ _pv = {"eval_mode": "parse_only", "expected_schema": "SALES", "expected_table": 
 assert all(_okpf(_pb, **_pv).values())  # structural data type match
 assert not _okpf(_pb, **{**_pv, "expected_table": "users"})["target_matches_expected"]
 assert not _okpf(_pb, **{**_pv, "expected_data_type": "VARCHAR(100)"})["expected_data_type"]
-_fb = {**_pb, "impact_json": {"risks": ["r"]}, "sql": "ALTER TABLE sales.orders ADD email VARCHAR(255)", "validation": {"valid": True, "issues": []}}
+_ran = {"stages_3_4": [{"name": n, "ok": True, "detail": "d"} for n in ("sql_parses_as_postgres", "sql_executes_on_postgres", "no_unrequested_destructive_sql", "rollback_sql_present")]}
+_fb = {**_pb, "impact_json": {"risks": ["r"]}, "sql": "ALTER TABLE sales.orders ADD email VARCHAR(255)", "validation": {"valid": True, "issues": [], "checks": _ran}}
+assert not _okpf({**_fb, "validation": {"valid": True, "issues": []}})["rollback_sql_present"]  # missing check = fail, not silent pass
+assert _okpf({**_pb, "change_json": {**_pb["change_json"], "scope": "all_tables"}}, eval_mode="parse_only", expected_scope="all_tables")["scope_matches_expected"]
+assert not _okpf(_pb, eval_mode="parse_only", expected_scope="all_tables")["scope_matches_expected"]
+assert preflight_eval_case(EXTRA_REGRESSION_CASES[-1])["errors"] == []  # all_tables needs no schema.table
 assert all(_okpf(_fb, sql_terms_json='["alter table", "add"]').values())
 assert not _okpf(_fb, sql_terms_json='["drop"]')["sql_terms_present"]
 assert not _okpf({**_fb, "validation": {"valid": False, "issues": ["x"]}})["validation_passed"]
 assert not _okpf({**_fb, "impact_json": {"risks": []}})["impact_risks_present"]
+
+# Golden fixtures: recorded LLM outputs replayed through the deterministic tail (guardrails, policy, lint, deliverables).
+import sys
+import types
+
+from schemaflow.deliverables import REVIEW_SECTIONS, deployment_plan, render_alembic_migration, render_review_checklist
+from schemaflow.pipeline import assemble_bundle
+
+_alembic = types.ModuleType("alembic")
+_executed = []
+_alembic.op = types.SimpleNamespace(execute=_executed.append)
+sys.modules["alembic"] = _alembic  # stub: lets the rendered migration run without the alembic package
+_fixtures = sorted(Path("fixtures/golden").glob("*.json"))
+assert len(_fixtures) >= 3
+for _fx_path in _fixtures:
+    _fx = json.loads(_fx_path.read_text(encoding="utf-8"))
+    _r = _fx["recorded"]
+    _b = assemble_bundle(_fx["change_text"], _r["change_json"], _r["impact_json"], _r["plan"], _r["sql"], _r["catalog"])
+    _got = {c["name"]: c["ok"] for g in _b["validation"]["checks"].values() for c in g}
+    assert _got == _fx["expected_checks"], (_fx_path.name, {k: v for k, v in _got.items() if _fx["expected_checks"].get(k) != v})
+    assert sorted({o["kind"] for o in _b["policy"]["destructive_ops"]}) == _fx["expected_destructive_kinds"], _fx_path.name
+    _ns = {}
+    exec(compile(render_alembic_migration(_b, "abc123def456", "2026-12-02T00:00:00+00:00"), _fx_path.name, "exec"), _ns)
+    _executed.clear()
+    _ns["upgrade"]()
+    assert _executed == [_b["sql_formatted"]], _fx_path.name  # repr() round-trips the SQL exactly
+    if _got["rollback_sql_present"]:
+        _ns["downgrade"]()
+        assert _executed[-1] == _b["rollback_sql"]
+    else:
+        try:
+            _ns["downgrade"]()
+            raise AssertionError("irreversible migration must refuse downgrade")
+        except NotImplementedError:
+            pass
+    _review = render_review_checklist(_b, "run.json", "group-1", "pf.json", "mig.py")
+    assert all(f"\n## {s}\n" in _review for s in REVIEW_SECTIONS), _fx_path.name
+    assert ("UNREQUESTED" in _review) == (not _got["no_unrequested_destructive_sql"])
+del sys.modules["alembic"]
+
+from schemaflow.guardrails import dry_run_checks
+
+assert all(c["ok"] and "(skipped)" in c["detail"] for c in dry_run_checks(None, "ALTER TABLE x"))
+_test_dsn = os.getenv("SCHEMAFLOW_TEST_PG_DSN")  # opt-in: a throwaway Postgres, e.g. docker postgres:17
+if _test_dsn:
+    import psycopg
+
+    def _okdr(sql):
+        return {c["name"]: c["ok"] for c in dry_run_checks(_test_dsn, sql)}
+
+    with psycopg.connect(_test_dsn, autocommit=True) as _c:
+        _c.execute("DROP TABLE IF EXISTS public.sf_dryrun_t; CREATE TABLE public.sf_dryrun_t (id int)")
+    _fwd = "ALTER TABLE public.sf_dryrun_t ADD COLUMN email TEXT;\nCREATE TABLE public.sf_dryrun_new (id int);\n"
+    assert _okdr(_fwd + "-- === ROLLBACK ===\nDROP TABLE public.sf_dryrun_new;\nALTER TABLE public.sf_dryrun_t DROP COLUMN email;") == {"sql_executes_on_postgres": True, "rollback_executes_on_postgres": True}
+    assert _okdr(_fwd + "-- === ROLLBACK ===\nALTER TABLE public.sf_dryrun_t DROP COLUMN nope;") == {"sql_executes_on_postgres": True, "rollback_executes_on_postgres": False}
+    assert _okdr("INSERT INTO public.sf_dryrun_t SELECT id FROM public.sf_dryrun_t WHERE email IS NULL;\nALTER TABLE public.sf_dryrun_t ADD COLUMN email TEXT;") == {"sql_executes_on_postgres": False, "rollback_executes_on_postgres": True}  # column used before ALTER
+    assert not _okdr("CREATE INDEX CONCURRENTLY ix_sf ON public.sf_dryrun_t (id);")["sql_executes_on_postgres"]  # not allowed in a transaction (nor in Alembic's)
+    with psycopg.connect(_test_dsn, autocommit=True) as _c:  # nothing committed
+        assert [r[0] for r in _c.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'sf_dryrun_t'")] == ["id"]
+        assert _c.execute("SELECT to_regclass('public.sf_dryrun_new')").fetchone()[0] is None
+        _c.execute("DROP TABLE public.sf_dryrun_t")
+
+_dp = deployment_plan({"plan": {}, "policy": {"destructive_ops": [{"kind": "alter_column_type"}]}, "rollback_sql": "-- none"}, ["dev", "prod"])
+assert _dp[0]["gates"] == ["no rollback SQL: take a backup/snapshot before applying"]
+assert [g.split(":")[0] for g in _dp[1]["gates"]] == ["dev deployed and postchecks green", "approval required", "maintenance window", "no rollback SQL"]
+assert _dp[1]["rollback"] == "restore from backup/snapshot"
 print("ok")

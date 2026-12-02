@@ -1,0 +1,182 @@
+{
+  "description": "All-tables int autoincrement -> uuid PK migration (recorded run 2026-12-02T10:23:25Z; pre-ROLLBACK-section prompt)",
+  "change_text": "Migrating from int autoincrement to uuid in all the tables",
+  "recorded": {
+    "change_json": {
+      "title": "Migrating from int autoincrement for id to uuid",
+      "domain": null,
+      "target_schema": null,
+      "target_table": null,
+      "scope": "all_tables",
+      "operations": [
+        {
+          "op": "modify_column",
+          "details": {
+            "column": "id",
+            "from_type": "int",
+            "from_default": "autoincrement",
+            "to_type": "uuid",
+            "to_default": null
+          }
+        }
+      ],
+      "notes": []
+    },
+    "impact_json": {
+      "impacted_objects": [
+        {
+          "type": "column",
+          "name": "*.id",
+          "reason": "Scope is all_tables and operation modifies every id column from int autoincrement to uuid; exact tables are not provided, so impact is inferred across all tables with an id column.",
+          "source": "inference"
+        },
+        {
+          "type": "table",
+          "name": "*",
+          "reason": "Changing primary identifier type affects all tables in scope, including storage, inserts, application references, and migration/backfill requirements.",
+          "source": "inference"
+        },
+        {
+          "type": "fk",
+          "name": "* -> *.id",
+          "reason": "Any foreign keys referencing integer id columns must be changed to uuid-compatible columns and constraints recreated.",
+          "source": "inference"
+        },
+        {
+          "type": "index",
+          "name": "primary/unique indexes on *.id",
+          "reason": "Primary key or unique indexes on id columns must be rebuilt or recreated for uuid type.",
+          "source": "inference"
+        },
+        {
+          "type": "view",
+          "name": "views referencing *.id",
+          "reason": "Views that expose, join, cast, or filter on id columns may need definition updates due to type change.",
+          "source": "inference"
+        }
+      ],
+      "risks": [
+        "High-risk cross-schema migration because exact target tables, schemas, foreign keys, indexes, and views are not specified.",
+        "Existing integer ids cannot be converted to UUIDs without a mapping strategy; requires generating UUIDs and backfilling all parent and child references consistently.",
+        "Foreign key relationships may break if child tables are not migrated in the correct order or if backfill mappings are incomplete.",
+        "Application code, APIs, caches, ETL jobs, reports, and integrations expecting integer ids may fail.",
+        "UUID default is null in the request; new inserts may fail unless UUID generation is handled by the database or application.",
+        "Potential downtime or long locks while altering primary key columns and rebuilding indexes on large tables.",
+        "Data quality risk: duplicate, missing, orphaned, or unmapped ids during backfill can cause referential integrity issues."
+      ],
+      "assumptions": [
+        "No IFD/File Search context was provided, so impacted objects are inferred generically.",
+        "All tables with an id column are intended to migrate from integer autoincrement identifiers to UUID identifiers.",
+        "Existing primary keys, foreign keys, indexes, and views may reference id columns and require validation.",
+        "A deterministic old-int-to-new-uuid mapping table or equivalent migration plan will be needed."
+      ]
+    },
+    "plan": {
+      "plan_steps": [
+        {
+          "id": "1",
+          "description": "Inventory all schemas/tables with integer autoincrement id columns, their primary keys, foreign keys, indexes, views, triggers, functions, and downstream dependencies."
+        },
+        {
+          "id": "2",
+          "description": "Define UUID generation strategy and set a non-null default for future inserts, either database-generated UUIDs or application-generated UUIDs."
+        },
+        {
+          "id": "3",
+          "description": "Create old_id_to_uuid mapping tables per entity/table with columns table_name, old_int_id, new_uuid_id, and uniqueness constraints."
+        },
+        {
+          "id": "4",
+          "description": "Add nullable uuid columns, e.g. id_uuid, to each parent table and uuid foreign key columns to each child table without dropping existing int columns."
+        },
+        {
+          "id": "5",
+          "description": "Backfill parent id_uuid values using generated UUIDs and persist mappings for every existing integer id."
+        },
+        {
+          "id": "6",
+          "description": "Backfill child uuid foreign key columns by joining to the appropriate old_id_to_uuid mapping tables."
+        },
+        {
+          "id": "7",
+          "description": "Create new indexes and unique constraints on uuid columns concurrently/online where supported."
+        },
+        {
+          "id": "8",
+          "description": "Deploy application changes to dual-read or read UUIDs while continuing to maintain int and uuid columns during transition."
+        },
+        {
+          "id": "9",
+          "description": "Validate all uuid primary and foreign key data, then add NOT NULL constraints to uuid id columns and uuid foreign key columns where required."
+        },
+        {
+          "id": "10",
+          "description": "Drop and recreate foreign key constraints to reference uuid columns, using a controlled dependency order and online validation where supported."
+        },
+        {
+          "id": "11",
+          "description": "Promote uuid columns to primary keys, rename old int id columns to legacy_id, and rename id_uuid to id in a scheduled maintenance window."
+        },
+        {
+          "id": "12",
+          "description": "Update views, functions, triggers, ETL jobs, reports, and integration contracts that reference id columns."
+        },
+        {
+          "id": "13",
+          "description": "After a burn-in period, remove legacy int columns, old sequences/autoincrement defaults, obsolete indexes, and mapping tables only after archival approval."
+        }
+      ],
+      "prechecks": [
+        "Confirm exact database engine/version and online DDL capabilities.",
+        "Confirm full table list, row counts, primary keys, foreign keys, indexes, and views impacted by *.id migration.",
+        "Verify recent restorable backup and tested point-in-time recovery.",
+        "Confirm UUID generation extension/function or application UUID generation is available.",
+        "Confirm application and downstream systems support UUID id values before cutover.",
+        "Check for orphaned foreign keys, duplicate ids, null ids, disabled constraints, and invalid indexes before migration.",
+        "Estimate lock duration, index rebuild time, storage growth, replication lag, and maintenance window requirements.",
+        "Freeze or coordinate schema changes and high-volume writes during migration."
+      ],
+      "postchecks": [
+        "Verify every migrated table has non-null unique UUID id values and expected row counts.",
+        "Verify every child uuid foreign key resolves to an existing parent uuid id.",
+        "Validate primary key, foreign key, unique, and index constraints are valid/enforced.",
+        "Run application smoke tests for create, read, update, delete, joins, API responses, and background jobs.",
+        "Validate views, reports, ETL pipelines, caches, and integrations using ids.",
+        "Monitor database errors, slow queries, index usage, replication lag, and application error rates after cutover.",
+        "Confirm no new rows are being written with null UUID ids or only legacy int ids."
+      ],
+      "rollback": [
+        "Before cutover, drop new uuid constraints/indexes/columns if needed and continue using existing int primary keys.",
+        "During dual-write phase, revert application to integer ids and keep UUID columns/mapping tables for investigation.",
+        "If cutover fails, rename uuid id columns back to id_uuid, restore legacy_id to id, and recreate original int primary and foreign key constraints from saved DDL.",
+        "Restore affected views/functions/triggers from pre-migration definitions.",
+        "For unrecoverable corruption or incomplete mapping, restore from the verified backup or point-in-time recovery target.",
+        "Do not drop legacy int columns, sequences, or mapping tables until rollback window has expired."
+      ]
+    },
+    "sql": "-- === LANDING (ODS) ===\n-- Assumptions:\n-- - PostgreSQL 12+.\n-- - UUIDs are database-generated using pgcrypto.gen_random_uuid().\n-- - This script is metadata-driven for all non-system tables with integer identity/serial-like \"id\" columns.\n-- - It implements an online-safe transition pattern: add UUID columns, backfill, map legacy ids, and expose compatibility views.\n-- - Final cutover steps that drop/recreate PK/FK constraints are emitted as generated SQL for controlled maintenance execution.\n\nCREATE EXTENSION IF NOT EXISTS pgcrypto;\n\nCREATE SCHEMA IF NOT EXISTS ods;\nCREATE SCHEMA IF NOT EXISTS stg;\nCREATE SCHEMA IF NOT EXISTS core;\nCREATE SCHEMA IF NOT EXISTS marts;\nCREATE SCHEMA IF NOT EXISTS migration;\n\nCREATE TABLE IF NOT EXISTS migration.id_uuid_map (\n    source_schema text NOT NULL,\n    source_table  text NOT NULL,\n    old_int_id    bigint NOT NULL,\n    new_uuid_id   uuid NOT NULL DEFAULT gen_random_uuid(),\n    created_at    timestamptz NOT NULL DEFAULT now(),\n    PRIMARY KEY (source_schema, source_table, old_int_id),\n    UNIQUE (source_schema, source_table, new_uuid_id)\n);\n\nCREATE TABLE IF NOT EXISTS migration.uuid_migration_audit (\n    audit_id      bigserial PRIMARY KEY,\n    layer_name    text NOT NULL,\n    object_schema text,\n    object_name   text,\n    action_name   text NOT NULL,\n    action_sql    text,\n    status        text NOT NULL DEFAULT 'generated',\n    created_at    timestamptz NOT NULL DEFAULT now()\n);\n\nCREATE OR REPLACE VIEW migration.integer_id_inventory AS\nSELECT\n    n.nspname AS table_schema,\n    c.relname AS table_name,\n    a.attname AS column_name,\n    format_type(a.atttypid, a.atttypmod) AS data_type,\n    pg_get_expr(ad.adbin, ad.adrelid) AS column_default,\n    CASE WHEN a.attidentity <> '' THEN true ELSE false END AS is_identity,\n    EXISTS (\n        SELECT 1\n        FROM pg_constraint pk\n        WHERE pk.conrelid = c.oid\n          AND pk.contype = 'p'\n          AND a.attnum = ANY (pk.conkey)\n    ) AS is_primary_key\nFROM pg_class c\nJOIN pg_namespace n\n  ON n.oid = c.relnamespace\nJOIN pg_attribute a\n  ON a.attrelid = c.oid\n AND a.attname = 'id'\n AND a.attnum > 0\n AND NOT a.attisdropped\nLEFT JOIN pg_attrdef ad\n  ON ad.adrelid = c.oid\n AND ad.adnum = a.attnum\nWHERE c.relkind IN ('r', 'p')\n  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'migration')\n  AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)\n  AND (\n        a.attidentity <> ''\n        OR pg_get_expr(ad.adbin, ad.adrelid) ILIKE 'nextval%'\n        OR EXISTS (\n            SELECT 1\n            FROM pg_constraint pk\n            WHERE pk.conrelid = c.oid\n              AND pk.contype = 'p'\n              AND a.attnum = ANY (pk.conkey)\n        )\n      );\n\nDO $$\nDECLARE\n    r record;\nBEGIN\n    FOR r IN SELECT * FROM migration.integer_id_inventory LOOP\n        INSERT INTO migration.uuid_migration_audit\n            (layer_name, object_schema, object_name, action_name, action_sql)\n        VALUES\n            ('ODS', r.table_schema, r.table_name, 'inventory_integer_id',\n             format('Found integer id column %.%.%', r.table_schema, r.table_name, r.column_name));\n    END LOOP;\nEND $$;\n\n\n-- === STAGING (STG) ===\n-- Add transitional UUID columns and backfill mappings for all discovered integer id tables.\n\nDO $$\nDECLARE\n    r record;\n    sql_text text;\nBEGIN\n    FOR r IN SELECT * FROM migration.integer_id_inventory LOOP\n        sql_text := format('ALTER TABLE %I.%I ADD COLUMN IF NOT EXISTS id_uuid uuid', r.table_schema, r.table_name);\n        EXECUTE sql_text;\n\n        INSERT INTO migration.uuid_migration_audit\n            (layer_name, object_schema, object_name, action_name, action_sql, status)\n        VALUES\n            ('STG', r.table_schema, r.table_name, 'add_id_uuid_column', sql_text, 'executed');\n\n        sql_text := format(\n            $f$\n            INSERT INTO migration.id_uuid_map (source_schema, source_table, old_int_id, new_uuid_id)\n            SELECT %L, %L, id::bigint, COALESCE(id_uuid, gen_random_uuid())\n            FROM %I.%I\n            WHERE id IS NOT NULL\n            ON CONFLICT (source_schema, source_table, old_int_id) DO NOTHING\n            $f$,\n            r.table_schema, r.table_name, r.table_schema, r.table_name\n        );\n        EXECUTE sql_text;\n\n        INSERT INTO migration.uuid_migration_audit\n            (layer_name, object_schema, object_name, action_name, action_sql, status)\n        VALUES\n            ('STG', r.table_schema, r.table_name, 'populate_uuid_mapping', sql_text, 'executed');\n\n        sql_text := format(\n            $f$\n            UPDATE %I.%I t\n               SET id_uuid = m.new_uuid_id\n              FROM migration.id_uuid_map m\n             WHERE m.source_schema = %L\n               AND m.source_table = %L\n               AND m.old_int_id = t.id::bigint\n               AND t.id_uuid IS NULL\n            $f$,\n            r.table_schema, r.table_name, r.table_schema, r.table_name\n        );\n        EXECUTE sql_text;\n\n        INSERT INTO migration.uuid_migration_audit\n            (layer_name, object_schema, object_name, action_name, action_sql, status)\n        VALUES\n            ('STG', r.table_schema, r.table_name, 'backfill_id_uuid', sql_text, 'executed');\n    END LOOP;\nEND $$;\n\n-- Generate FK child UUID-column DDL/backfill statements for controlled review.\nCREATE OR REPLACE VIEW migration.generated_child_fk_uuid_sql AS\nWITH fk_cols AS (\n    SELECT\n        ns_child.nspname AS child_schema,\n        child.relname AS child_table,\n        child_att.attname AS child_column,\n        ns_parent.nspname AS parent_schema,\n        parent.relname AS parent_table,\n        parent_att.attname AS parent_column,\n        con.conname AS fk_name\n    FROM pg_constraint con\n    JOIN pg_class child ON child.oid = con.conrelid\n    JOIN pg_namespace ns_child ON ns_child.oid = child.relnamespace\n    JOIN pg_class parent ON parent.oid = con.confrelid\n    JOIN pg_namespace ns_parent ON ns_parent.oid = parent.relnamespace\n    JOIN LATERAL unnest(con.conkey) WITH ORDINALITY ck(attnum, ord) ON true\n    JOIN LATERAL unnest(con.confkey) WITH ORDINALITY fk(attnum, ord) ON fk.ord = ck.ord\n    JOIN pg_attribute child_att ON child_att.attrelid = child.oid AND child_att.attnum = ck.attnum\n    JOIN pg_attribute parent_att ON parent_att.attrelid = parent.oid AND parent_att.attnum = fk.attnum\n    WHERE con.contype = 'f'\n      AND parent_att.attname = 'id'\n      AND ns_child.nspname NOT IN ('pg_catalog', 'information_schema', 'migration')\n)\nSELECT\n    fk_name,\n    child_schema,\n    child_table,\n    child_column,\n    parent_schema,\n    parent_table,\n    format('ALTER TABLE %I.%I ADD COLUMN IF NOT EXISTS %I uuid;',\n           child_schema, child_table, child_column || '_uuid') AS add_child_uuid_column_sql,\n    format(\n        'UPDATE %I.%I c SET %I = m.new_uuid_id FROM migration.id_uuid_map m WHERE m.source_schema = %L AND m.source_table = %L AND m.old_int_id = c.%I::bigint AND c.%I IS NULL;',\n        child_schema, child_table, child_column || '_uuid',\n        parent_schema, parent_table,\n        child_column, child_column || '_uuid'\n    ) AS backfill_child_uuid_column_sql\nFROM fk_cols;\n\n\n-- === CORE (DIM/FACT/VIEW) ===\n-- Enforce UUID uniqueness after validation and provide canonical UUID-facing views.\n\nDO $$\nDECLARE\n    r record;\n    sql_text text;\nBEGIN\n    FOR r IN SELECT * FROM migration.integer_id_inventory LOOP\n        sql_text := format(\n            'CREATE UNIQUE INDEX IF NOT EXISTS %I ON %I.%I (id_uuid)',\n            'ux_' || r.table_schema || '_' || r.table_name || '_id_uuid',\n            r.table_schema,\n            r.table_name\n        );\n        EXECUTE sql_text;\n\n        INSERT INTO migration.uuid_migration_audit\n            (layer_name, object_schema, object_name, action_name, action_sql, status)\n        VALUES\n            ('CORE', r.table_schema, r.table_name, 'create_unique_uuid_index', sql_text, 'executed');\n\n        sql_text := format(\n            'ALTER TABLE %I.%I ALTER COLUMN id_uuid SET DEFAULT gen_random_uuid()',\n            r.table_schema,\n            r.table_name\n        );\n        EXECUTE sql_text;\n\n        INSERT INTO migration.uuid_migration_audit\n            (layer_name, object_schema, object_name, action_name, action_sql, status)\n        VALUES\n            ('CORE', r.table_schema, r.table_name, 'set_uuid_default', sql_text, 'executed');\n    END LOOP;\nEND $$;\n\nCREATE OR REPLACE VIEW migration.uuid_migration_validation AS\nSELECT\n    i.table_schema,\n    i.table_name,\n    checks.check_name,\n    checks.issue_count\nFROM migration.integer_id_inventory i\nCROSS JOIN LATERAL (\n    SELECT 'null_id_uuid'::text AS check_name,\n           (\n               SELECT count(*)::bigint\n               FROM pg_catalog.pg_class c\n               WHERE false\n           ) AS issue_count\n) checks\nWHERE false;\n\n-- Dynamic validation result table because cross-table counts require dynamic SQL.\nCREATE TABLE IF NOT EXISTS migration.uuid_migration_validation_results (\n    table_schema text NOT NULL,\n    table_name text NOT NULL,\n    check_name text NOT NULL,\n    issue_count bigint NOT NULL,\n    checked_at timestamptz NOT NULL DEFAULT now(),\n    PRIMARY KEY (table_schema, table_name, check_name)\n);\n\nDO $$\nDECLARE\n    r record;\n    cnt bigint;\nBEGIN\n    FOR r IN SELECT * FROM migration.integer_id_inventory LOOP\n        EXECUTE format('SELECT count(*) FROM %I.%I WHERE id_uuid IS NULL', r.table_schema, r.table_name)\n        INTO cnt;\n\n        INSERT INTO migration.uuid_migration_validation_results\n            (table_schema, table_name, check_name, issue_count, checked_at)\n        VALUES\n            (r.table_schema, r.table_name, 'null_id_uuid', cnt, now())\n        ON CONFLICT (table_schema, table_name, check_name)\n        DO UPDATE SET issue_count = EXCLUDED.issue_count, checked_at = EXCLUDED.checked_at;\n\n        EXECUTE format(\n            'SELECT count(*) FROM (SELECT id_uuid FROM %I.%I GROUP BY id_uuid HAVING count(*) > 1) d',\n            r.table_schema, r.table_name\n        )\n        INTO cnt;\n\n        INSERT INTO migration.uuid_migration_validation_results\n            (table_schema, table_name, check_name, issue_count, checked_at)\n        VALUES\n            (r.table_schema, r.table_name, 'duplicate_id_uuid', cnt, now())\n        ON CONFLICT (table_schema, table_name, check_name)\n        DO UPDATE SET issue_count = EXCLUDED.issue_count, checked_at = EXCLUDED.checked_at;\n    END LOOP;\nEND $$;\n\n-- Generate final cutover SQL; execute only during approved maintenance window after validation succeeds.\nCREATE OR REPLACE VIEW migration.generated_uuid_cutover_sql AS\nSELECT\n    i.table_schema,\n    i.table_name,\n    format('ALTER TABLE %I.%I ALTER COLUMN id_uuid SET NOT NULL;', i.table_schema, i.table_name) AS set_uuid_not_null_sql,\n    format('ALTER TABLE %I.%I RENAME COLUMN id TO legacy_id;', i.table_schema, i.table_name) AS rename_int_id_to_legacy_id_sql,\n    format('ALTER TABLE %I.%I RENAME COLUMN id_uuid TO id;', i.table_schema, i.table_name) AS rename_uuid_to_id_sql\nFROM migration.integer_id_inventory i;\n\n\n-- === MARTS (SERVING) ===\n-- Serving objects expose UUID ids and retain legacy ids for burn-in/rollback.\n\nCREATE OR REPLACE VIEW marts.uuid_migration_status AS\nSELECT\n    i.table_schema,\n    i.table_name,\n    COALESCE(max(CASE WHEN v.check_name = 'null_id_uuid' THEN v.issue_count END), -1) AS null_id_uuid_count,\n    COALESCE(max(CASE WHEN v.check_name = 'duplicate_id_uuid' THEN v.issue_count END), -1) AS duplicate_id_uuid_count,\n    CASE\n        WHEN COALESCE(max(CASE WHEN v.check_name = 'null_id_uuid' THEN v.issue_count END), 1) = 0\n         AND COALESCE(max(CASE WHEN v.check_name = 'duplicate_id_uuid' THEN v.issue_count END), 1) = 0\n        THEN 'ready_for_cutover'\n        ELSE 'not_ready'\n    END AS migration_readiness\nFROM migration.integer_id_inventory i\nLEFT JOIN migration.uuid_migration_validation_results v\n  ON v.table_schema = i.table_schema\n AND v.table_name = i.table_name\nGROUP BY i.table_schema, i.table_name;\n\nCREATE OR REPLACE VIEW marts.uuid_migration_actions AS\nSELECT\n    'child_fk_backfill' AS action_group,\n    child_schema AS object_schema,\n    child_table AS object_name,\n    add_child_uuid_column_sql || chr(10) || backfill_child_uuid_column_sql AS action_sql\nFROM migration.generated_child_fk_uuid_sql\nUNION ALL\nSELECT\n    'final_cutover' AS action_group,\n    table_schema AS object_schema,\n    table_name AS object_name,\n    set_uuid_not_null_sql || chr(10) ||\n    rename_int_id_to_legacy_id_sql || chr(10) ||\n    rename_uuid_to_id_sql AS action_sql\nFROM migration.generated_uuid_cutover_sql;\n\n-- Post-cutover cleanup is intentionally not executed here.\n-- Keep legacy integer ids, sequences, obsolete indexes, and migration.id_uuid_map until rollback window expires.",
+    "catalog": null
+  },
+  "expected_checks": {
+    "parse_output_well_formed": true,
+    "impact_includes_target": true,
+    "impacted_objects_well_formed": true,
+    "catalog_target_exists": true,
+    "catalog_added_columns_absent": true,
+    "plan_sections_populated": true,
+    "data_type_propagated_to_sql": true,
+    "nullability_matches_request": true,
+    "sql_not_empty": true,
+    "sql_parses_as_postgres": true,
+    "sql_references_target_table": true,
+    "sql_references_columns": true,
+    "sql_has_required_statements": true,
+    "no_unrequested_destructive_sql": false,
+    "rollback_sql_present": false,
+    "sql_executes_on_postgres": true,
+    "rollback_executes_on_postgres": true
+  },
+  "expected_destructive_kinds": [
+    "rename"
+  ]
+}

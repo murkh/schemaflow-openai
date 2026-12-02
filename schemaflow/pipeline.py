@@ -1,10 +1,14 @@
 import json
+from pathlib import Path
 
+import sqlfluff
 from agents import FileSearchTool, trace
 
-from .config import RAG_MAX_RESULTS, SCHEMAFLOW_TRACE_GROUP_ID
+from .catalog import fetch_table_catalog
+from .config import DRYRUN_DSN, ENVIRONMENTS, PG_DSN, RAG_MAX_RESULTS, SCHEMAFLOW_TRACE_GROUP_ID, SQL_TEMPLATE_PATH
+from .deliverables import deployment_plan
 from .file_search import agent_file_search_results
-from .guardrails import run_stages_1_2_guardrails, run_stages_3_4_guardrails
+from .guardrails import destructive_policy, lint_sql, run_stages_1_2_guardrails, run_stages_3_4_guardrails, split_rollback
 from .models import CHANGE_OUTPUT_SCHEMA, IMPACT_OUTPUT_SCHEMA, PLAN_OUTPUT_SCHEMA
 from .runner import run_schemaflow_json_agent, run_schemaflow_text_agent
 from .tracing import trace_function_result
@@ -69,16 +73,20 @@ Guidance:
 
 SQL_SYSTEM = """
 You are a senior data engineer producing SQL for multi-layer data stacks.
-Output a SINGLE plaintext script with FOUR sections in order:
+Output a SINGLE plaintext script with FIVE sections in order:
 1) -- === LANDING (ODS) ===
 2) -- === STAGING (STG) ===
 3) -- === CORE (DIM/FACT/VIEW) ===
 4) -- === MARTS (SERVING) ===
+5) -- === ROLLBACK ===
 Rules:
 - PostgreSQL dialect.
 - Prefer idempotent DDL where possible.
 - Propagate requested changes through downstream layers.
 - Include concise assumptions as comments.
+- No destructive statements (DROP, TRUNCATE, DELETE, RENAME, column type changes) unless the change request explicitly asks for them; use CREATE OR REPLACE VIEW for view propagation.
+- ROLLBACK section: executable SQL that reverses sections 1-4 in reverse order. If a step cannot be reversed, say so in a comment.
+- If ORG_SQL_CONVENTIONS are provided, follow them.
 """.strip()
 
 
@@ -99,12 +107,34 @@ def parse_change(change_text):
     return change_json
 
 
+def org_sql_conventions():
+    """SCHEMAFLOW_SQL_TEMPLATE_PATH contents as a prompt part; [] when unset. A set-but-missing path raises."""
+    if not SQL_TEMPLATE_PATH:
+        return []
+    return ["ORG_SQL_CONVENTIONS:\n" + Path(SQL_TEMPLATE_PATH).read_text(encoding="utf-8")]
+
+
+def fetch_catalog(change_json):
+    """Live catalog for single-table requests when SCHEMAFLOW_PG_DSN is set; None otherwise."""
+    schema, table = change_json.get("target_schema"), change_json.get("target_table")
+    if not PG_DSN or change_json.get("scope") == "all_tables" or not (schema and table):
+        print("No catalog lookup (needs SCHEMAFLOW_PG_DSN and a single schema.table target).")
+        return None
+    with trace("SchemaFlow Catalog Lookup", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "catalog_lookup"}):
+        catalog = fetch_table_catalog(PG_DSN, schema, table)
+        trace_function_result("Catalog fetched", input_obj={"schema": schema, "table": table}, output_obj=catalog)
+    return catalog
+
+
 def run_flow(change_text, rag_vector_store_id):
     """Stages 1-4 + stage guardrails; returns the final bundle."""
+    org_part = org_sql_conventions()  # read first: a bad template path fails before any LLM spend
     change_json = parse_change(change_text)
+    catalog = fetch_catalog(change_json)
+    catalog_part = ["CATALOG_JSON (live Postgres catalog; authoritative for existing columns, types, indexes, dependent views):\n" + json.dumps(catalog, ensure_ascii=False)] if catalog else []
 
     # Stage 2 - Impact Analysis
-    impact_user_parts = ["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False)]
+    impact_user_parts = ["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), *catalog_part]
     impact_tools = []
     if rag_vector_store_id:
         impact_tools.append(FileSearchTool(vector_store_ids=[rag_vector_store_id], max_num_results=RAG_MAX_RESULTS, include_search_results=True))
@@ -119,10 +149,9 @@ def run_flow(change_text, rag_vector_store_id):
         impact_json.setdefault("impacted_objects", [])
         impact_json.setdefault("risks", [])
         impact_json.setdefault("assumptions", [])
-    passed_12, checks_12 = run_stages_1_2_guardrails(change_json, impact_json)
 
     # Stage 3 - Execution Plan
-    plan_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "IMPACT_JSON:\n" + json.dumps(impact_json, ensure_ascii=False)])
+    plan_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "IMPACT_JSON:\n" + json.dumps(impact_json, ensure_ascii=False), *catalog_part])
     plan_json, _ = run_schemaflow_json_agent(name="SchemaFlow Plan Agent", instructions=PLAN_SYSTEM, prompt=plan_user, output_schema=PLAN_OUTPUT_SCHEMA, workflow_name="SchemaFlow Stage 3 Execution Plan", metadata={"stage": "execution_plan"})
     if isinstance(plan_json, dict):
         plan_json.setdefault("plan_steps", [])
@@ -131,9 +160,17 @@ def run_flow(change_text, rag_vector_store_id):
         plan_json.setdefault("rollback", [])
 
     # Stage 4 - SQL Generation
-    sql_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "PLAN_JSON:\n" + json.dumps(plan_json, ensure_ascii=False)])
+    sql_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "PLAN_JSON:\n" + json.dumps(plan_json, ensure_ascii=False), *catalog_part, *org_part])
     sql_text, _ = run_schemaflow_text_agent(name="SchemaFlow SQL Agent", instructions=SQL_SYSTEM, prompt=sql_user, workflow_name="SchemaFlow Stage 4 SQL Generation", metadata={"stage": "sql_generation"})
-    passed_34, checks_34 = run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text)
+    return assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog, rag_vector_store_id, rag_file_search_results)
+
+
+def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog=None, rag_vector_store_id=None, rag_file_search_results=()):
+    """Deterministic tail of the flow (guardrails, lint/format, policy, deployment plan). Golden fixtures replay recorded LLM outputs through it."""
+    rag_file_search_results = list(rag_file_search_results)
+    passed_12, checks_12 = run_stages_1_2_guardrails(change_json, impact_json, catalog)
+    passed_34, checks_34 = run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text, DRYRUN_DSN)
+    forward_sql, rollback_sql = split_rollback(sql_text or "")
 
     validation = {
         "valid": passed_12 and passed_34,
@@ -144,11 +181,17 @@ def run_flow(change_text, rag_vector_store_id):
         bundle = {
             "summary": {"impact_risks": impact_json.get("risks", []), "rag_hits": len(rag_file_search_results)},
             "rag": {"vector_store_id": rag_vector_store_id, "file_search_results": rag_file_search_results},
+            "catalog": catalog,
             "change_json": change_json,
             "impact_json": impact_json,
             "plan": plan_json,
             "sql": sql_text,
+            "sql_formatted": sqlfluff.fix(forward_sql, dialect="postgres"),
+            "rollback_sql": rollback_sql,
+            "sql_lint": [f"{code} L{line}: {desc}" for code, line, desc in lint_sql(forward_sql)],
+            "policy": destructive_policy(change_text, sql_text),
             "validation": validation,
         }
+        bundle["deployment_plan"] = deployment_plan(bundle, ENVIRONMENTS)
         trace_function_result("Final bundle assembled", output_obj=bundle)
     return bundle

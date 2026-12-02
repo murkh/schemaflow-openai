@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,6 +13,7 @@ from schemaflow import (
     DELETE_VECTOR_STORE_AFTER_RUN,
     MODEL,
     PDF_PATH,
+    PROMPTFOO_LATEST_JSON,
     RAG_VECTOR_STORE_ID,
     SCHEMAFLOW_TRACE_GROUP_ID,
     TRACE_INCLUDE_SENSITIVE_DATA,
@@ -18,6 +21,8 @@ from schemaflow import (
     create_pdf_vector_store,
     flush_traces,
     pretty,
+    render_alembic_migration,
+    render_review_checklist,
     run_flow,
     run_post_artifact_guardrails,
     run_pre_promptfoo_guardrails,
@@ -133,7 +138,17 @@ def run_pipeline(change_text, rag_vector_store_id):
         print(f"  [{'OK  ' if c['ok'] else 'FAIL'}] {c['name']:35s} {c['detail']}")
     if not passed_pp:
         print("\nOne or more readiness checks failed. Promptfoo will likely fail or eval stale state.")
-    pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": validation["valid"], "issues": validation["issues"]})
+
+    revision = uuid.uuid4().hex[:12]
+    slug = re.sub(r"[^a-z0-9]+", "_", (change_json.get("title") or "").lower()).strip("_")[:40] or "schemaflow"
+    migration_path = Path("artifacts/migrations") / f"{revision}_{slug}.py"
+    migration_path.parent.mkdir(parents=True, exist_ok=True)
+    migration_path.write_text(render_alembic_migration(bundle, revision, datetime.now(timezone.utc).isoformat()), encoding="utf-8")
+    review_path = out_dir / f"schemaflow_run_{ts}_review.md"
+    review_path.write_text(render_review_checklist(bundle, out_path.resolve(), SCHEMAFLOW_TRACE_GROUP_ID, PROMPTFOO_LATEST_JSON.resolve(), migration_path.resolve()), encoding="utf-8")
+    print("Alembic migration:", migration_path.resolve())
+    print("Review checklist:", review_path.resolve())
+    pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": bundle["validation"]["valid"], "issues": bundle["validation"]["issues"]})
 
 
 if __name__ == "__main__":

@@ -1,16 +1,91 @@
+import functools
 import json
 import logging
 import re
 
+import sqlfluff
 import sqlglot
 from agents import guardrail_span, trace
 from sqlglot import exp
 
+from .catalog import dry_run
 from .config import SCHEMAFLOW_TRACE_GROUP_ID
 from .tracing import flush_traces, trace_function_result
 
 
-def stages_1_2_checks(change_json, impact_json):
+_ROLLBACK_HEADER_RE = re.compile(r"^[ \t]*--[ \t]*=+[ \t]*ROLLBACK\b[^\n]*$", re.I | re.M)
+
+
+def split_rollback(sql):
+    """(forward_sql, rollback_sql) split at the '-- === ROLLBACK ===' section header; rollback is '' when absent."""
+    parts = _ROLLBACK_HEADER_RE.split(sql, maxsplit=1)
+    return parts[0], (parts[1] if len(parts) > 1 else "")
+
+
+def strip_sql_comments(sql):
+    return re.sub(r"--[^\n]*|/\*.*?\*/", "", sql, flags=re.S)
+
+
+# UPDATE [ONLY] table [[AS] alias] SET — table name required, so ON CONFLICT ... DO UPDATE SET never matches.
+UPDATE_STMT_RE = r"\bupdate\s+(?:only\s+)?[\w.\"]+(?:\s+(?:as\s+)?(?!set\b)\w+)?\s+set\b"
+
+# (kind, statement regex, change-text intent regex that makes it "requested").
+# ponytail: regex over comment-stripped statements (also sees DO bodies / EXECUTE strings, which sqlglot can't);
+# string literals containing ';' can mis-split. Move to a sqlfluff parse-tree walk if that bites.
+_DESTRUCTIVE = [
+    ("drop", r"\bdrop\s+(?:table|column|index|view|materialized\s+view|schema|constraint|sequence)\b", r"\b(?:drop|remove|delete|deprecate|retire)"),
+    ("truncate", r"\btruncate\b", r"\b(?:truncate|purge|wipe)"),
+    ("delete_without_where", r"\bdelete\s+from\b(?![\s\S]*\bwhere\b)", r"\b(?:delete|purge|wipe|truncate)"),
+    ("update_without_where", UPDATE_STMT_RE + r"(?![\s\S]*\bwhere\b)", r"\b(?:backfill|populate|update|source)"),
+    ("alter_column_type", r"\balter\s+column\s+[\w\"]+\s+(?:set\s+data\s+)?type\b", r"\b(?:type|convert|migrat|change|cast|widen|narrow)"),
+    ("rename", r"\brename\b", r"\brename"),
+]
+
+
+def destructive_policy(change_text, sql_text):
+    """Destructive statements in the forward SQL, each marked requested/unrequested by the change text."""
+    forward, _ = split_rollback(sql_text or "")
+    ops = []
+    for stmt in strip_sql_comments(forward).split(";"):
+        for kind, stmt_rx, intent_rx in _DESTRUCTIVE:
+            if re.search(stmt_rx, stmt, re.I):
+                ops.append({"kind": kind, "statement": " ".join(stmt.split())[:120], "requested": bool(re.search(intent_rx, change_text or "", re.I))})
+    return {"destructive_ops": ops, "requires_approval": bool(ops)}
+
+
+@functools.lru_cache(maxsize=8)
+def lint_sql(sql):
+    """sqlfluff Postgres lint as (code, line, description) tuples; code PRS = not parseable as Postgres. Cached: guardrails and bundle share one lint."""
+    return tuple((v["code"], v["start_line_no"], v["description"]) for v in sqlfluff.lint(sql, dialect="postgres"))
+
+
+def _op_columns(change_json, op_filter=""):
+    """Lowercased column names from operation details, optionally only ops whose name contains op_filter."""
+    cols = []
+    for op in ((change_json.get("operations") if isinstance(change_json, dict) else None) or []):
+        if not isinstance(op, dict) or op_filter not in str(op.get("op") or "").lower():
+            continue
+        details = op.get("details")
+        if isinstance(details, dict):
+            cols += [v.strip().lower() for k in ("column", "column_name", "name") if isinstance(v := details.get(k), str) and v.strip()]
+    return cols
+
+
+def catalog_checks(change_json, catalog):
+    if catalog is None:
+        skipped = "no catalog (SCHEMAFLOW_PG_DSN unset or not a single-table request) (skipped)"
+        return [{"name": n, "ok": True, "detail": skipped} for n in ("catalog_target_exists", "catalog_added_columns_absent")]
+    fqn = f"{catalog['schema']}.{catalog['table']}"
+    creates = any(re.fullmatch(r"create(?:_table)?", str(op.get("op") or "").lower()) for op in (change_json.get("operations") or []) if isinstance(op, dict))
+    existing = {c["name"].lower() for c in catalog["columns"]}
+    clashes = [c for c in _op_columns(change_json, "add") if c in existing]
+    return [
+        {"name": "catalog_target_exists", "ok": catalog["exists"] or creates, "detail": f"{fqn} exists={catalog['exists']}, create_op={creates}"},
+        {"name": "catalog_added_columns_absent", "ok": not clashes, "detail": f"already in {fqn}: {clashes}" if clashes else "no added column already exists"},
+    ]
+
+
+def stages_1_2_checks(change_json, impact_json, catalog=None):
     change = change_json if isinstance(change_json, dict) else {}
     target_schema = (change.get("target_schema") or "").strip()
     target_table = (change.get("target_table") or "").strip()
@@ -38,6 +113,7 @@ def stages_1_2_checks(change_json, impact_json):
             "ok": not malformed,
             "detail": "all populated" if not malformed else f"missing fields at indices {malformed[:5]}",
         },
+        *catalog_checks(change, catalog),
     ]
 
 
@@ -91,7 +167,7 @@ def _column_facts(sql):
 
 def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
     text = change_text or ""
-    sql = sql_text or ""
+    sql, rollback_sql = split_rollback(sql_text or "")  # forward checks must not see the (intentionally destructive) rollback
     checks = []
 
     def check(name, ok, detail):
@@ -101,11 +177,7 @@ def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
     missing = [k for k in ["plan_steps", "prechecks", "postchecks", "rollback"] if not plan.get(k)]
     check("plan_sections_populated", not missing, "all four populated" if not missing else f"empty: {missing}")
 
-    cols = []
-    for op in ((change_json.get("operations") if isinstance(change_json, dict) else None) or []):
-        details = op.get("details") if isinstance(op, dict) else None
-        if isinstance(details, dict):
-            cols += [v.strip().lower() for k in ("column", "column_name", "name") if isinstance(v := details.get(k), str) and v.strip()]
+    cols = _op_columns(change_json)
     try:
         facts = [f for f in _column_facts(sql) if f[0] in cols]
         parse_error = None
@@ -136,6 +208,8 @@ def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
         return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", sql, re.I)
 
     check("sql_not_empty", sql.strip(), f"{len(sql.strip())} chars")
+    prs = [f"L{line}: {desc[:120]}" for code, line, desc in lint_sql(sql) if code == "PRS"] if sql.strip() else []
+    check("sql_parses_as_postgres", sql.strip() and not prs, f"unparsable: {prs[:3]}" if prs else "sqlfluff postgres grammar parsed every statement")
     table = ((change_json.get("target_table") if isinstance(change_json, dict) else None) or "").strip()
     if not table:
         check("sql_references_target_table", True, "no target table in change request (skipped)")
@@ -146,6 +220,11 @@ def stages_3_4_checks(change_text, change_json, plan_json, sql_text):
     required = _required_statements(text)
     missing_kw = [k for k, rx in required.items() if not re.search(rx, sql, re.I)]
     check("sql_has_required_statements", not missing_kw, f"missing: {missing_kw}" if missing_kw else f"all present: {list(required)}")
+    ops = destructive_policy(text, sql)["destructive_ops"]
+    unrequested = [f"{o['kind']}: {o['statement']}" for o in ops if not o["requested"]]
+    check("no_unrequested_destructive_sql", not unrequested, f"unrequested: {unrequested[:3]}" if unrequested else f"{len(ops)} destructive op(s), all requested")
+    rollback_body = strip_sql_comments(rollback_sql).strip()
+    check("rollback_sql_present", rollback_body, f"{len(rollback_body)} chars of ROLLBACK SQL" if rollback_body else "no SQL in -- === ROLLBACK === section")
     return checks
 
 
@@ -160,12 +239,33 @@ def _run_guardrails(label, stage, checks):
     return passed, checks
 
 
-def run_stages_1_2_guardrails(change_json, impact_json):
-    return _run_guardrails("Stages 1-2", "stages_1_2_guardrails", stages_1_2_checks(change_json, impact_json))
+def run_stages_1_2_guardrails(change_json, impact_json, catalog=None):
+    return _run_guardrails("Stages 1-2", "stages_1_2_guardrails", stages_1_2_checks(change_json, impact_json, catalog))
 
 
-def run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text):
-    return _run_guardrails("Stages 3-4", "stages_3_4_guardrails", stages_3_4_checks(change_text, change_json, plan_json, sql_text))
+def dry_run_checks(dsn, sql_text):
+    """Execute forward + rollback SQL against a real Postgres in a rolled-back transaction; skipped without a DSN."""
+    names = ("sql_executes_on_postgres", "rollback_executes_on_postgres")
+    if not dsn:
+        return [{"name": n, "ok": True, "detail": "SCHEMAFLOW_DRYRUN_DSN unset (skipped)"} for n in names]
+    forward, rollback = split_rollback(sql_text or "")
+    has_rollback = bool(strip_sql_comments(rollback).strip())
+    forward_error, rollback_error = dry_run(dsn, forward, rollback if has_rollback else None)
+    if not has_rollback:
+        rollback_check = (True, "no rollback SQL to run (rollback_sql_present covers it) (skipped)")
+    elif forward_error:
+        rollback_check = (False, "not run: forward SQL failed")
+    else:
+        rollback_check = (rollback_error is None, rollback_error or "rollback SQL ran after forward SQL")
+    return [
+        {"name": names[0], "ok": forward_error is None, "detail": forward_error or "forward SQL ran in a rolled-back transaction"},
+        {"name": names[1], "ok": rollback_check[0], "detail": rollback_check[1]},
+    ]
+
+
+def run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text, dry_run_dsn=None):
+    checks = stages_3_4_checks(change_text, change_json, plan_json, sql_text) + dry_run_checks(dry_run_dsn, sql_text)
+    return _run_guardrails("Stages 3-4", "stages_3_4_guardrails", checks)
 
 
 def post_artifact_checks(out_path, bundle):
@@ -247,8 +347,10 @@ def promptfoo_assert_checks(bundle, vars_):
         target = (actual == expected, f"expected target {expected}, got {actual}")
     else:
         target = (True, "target expectation not configured")
+    exp_scope = vars_.get("expected_scope")
     checks = [
         {"name": "target_matches_expected", "ok": target[0], "detail": target[1]},
+        {"name": "scope_matches_expected", "ok": not exp_scope or change.get("scope") == exp_scope, "detail": f"expected scope {exp_scope}, got {change.get('scope')}" if exp_scope else "scope expectation not configured"},
         {"name": "parsed_operation_present", "ok": isinstance(operations, list) and len(operations) > 0, "detail": "expected at least one parsed operation"},
     ]
     if vars_.get("eval_mode", "full_flow") == "parse_only":
@@ -268,4 +370,9 @@ def promptfoo_assert_checks(bundle, vars_):
             {"name": "sql_terms_present", "ok": not missing, "detail": "missing SQL terms: " + ", ".join(map(str, missing))},
             {"name": "validation_passed", "ok": bool(validation.get("valid")), "detail": "validation issues: " + "; ".join(map(str, validation.get("issues") or []))},
         ]
+        # Surface the production-safety checks as their own Promptfoo rows (validation_passed alone hides which failed).
+        ran = {c["name"]: c for group in (validation.get("checks") or {}).values() for c in group}
+        for name in ("sql_parses_as_postgres", "sql_executes_on_postgres", "no_unrequested_destructive_sql", "rollback_sql_present"):
+            c = ran.get(name)
+            checks.append({"name": name, "ok": bool(c and c["ok"]), "detail": c["detail"] if c else "check not run"})
     return checks
