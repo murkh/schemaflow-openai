@@ -10,6 +10,8 @@ from agents import custom_span, trace
 
 from schemaflow import (
     AGENTS_SDK_VERSION,
+    ALEMBIC_CONFIG_PATH,
+    ALEMBIC_SCRIPT_LOCATION,
     DELETE_VECTOR_STORE_AFTER_RUN,
     MODEL,
     PDF_PATH,
@@ -23,6 +25,7 @@ from schemaflow import (
     pretty,
     render_alembic_migration,
     render_review_checklist,
+    resolve_alembic_head,
     run_flow,
     run_post_artifact_guardrails,
     run_pre_promptfoo_guardrails,
@@ -46,6 +49,11 @@ def main():
         raise SystemExit("Change request text required: pass a file path or pipe via stdin")
     if PDF_PATH and RAG_VECTOR_STORE_ID:
         raise SystemExit("Set only one of SCHEMAFLOW_PDF_PATH or SCHEMAFLOW_VECTOR_STORE_ID")
+    down_revision = resolve_alembic_head(ALEMBIC_CONFIG_PATH, ALEMBIC_SCRIPT_LOCATION)
+    print(
+        "Alembic down_revision:",
+        down_revision or "(none; set SCHEMAFLOW_ALEMBIC_CONFIG or SCHEMAFLOW_ALEMBIC_SCRIPT_LOCATION to auto-resolve)",
+    )
     created_vector_store = bool(PDF_PATH)
     if PDF_PATH:
         rag_vector_store, rag_vector_store_file = create_pdf_vector_store(PDF_PATH)
@@ -58,7 +66,7 @@ def main():
             print("No PDF configured (SCHEMAFLOW_PDF_PATH); running without RAG.")
 
     try:
-        run_pipeline(change_text, rag_vector_store_id)
+        run_pipeline(change_text, rag_vector_store_id, down_revision=down_revision)
     finally:
         # Runs on success or failure. Only deletes stores this run created; a user-supplied SCHEMAFLOW_VECTOR_STORE_ID is never touched.
         with trace("SchemaFlow Optional Cleanup", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "optional_cleanup", "delete_vector_store_after_run": DELETE_VECTOR_STORE_AFTER_RUN}):
@@ -83,7 +91,7 @@ def _print_checks(label, checks):
     return passed
 
 
-def run_pipeline(change_text, rag_vector_store_id):
+def run_pipeline(change_text, rag_vector_store_id, down_revision=None):
     bundle = run_flow(change_text, rag_vector_store_id)
     change_json, impact_json, plan_json, sql_text = bundle["change_json"], bundle["impact_json"], bundle["plan"], bundle["sql"]
     rag_file_search_results = bundle["rag"]["file_search_results"]
@@ -143,11 +151,17 @@ def run_pipeline(change_text, rag_vector_store_id):
     slug = re.sub(r"[^a-z0-9]+", "_", (change_json.get("title") or "").lower()).strip("_")[:40] or "schemaflow"
     migration_path = Path("artifacts/migrations") / f"{revision}_{slug}.py"
     migration_path.parent.mkdir(parents=True, exist_ok=True)
-    migration_path.write_text(render_alembic_migration(bundle, revision, datetime.now(timezone.utc).isoformat()), encoding="utf-8")
+    migration_path.write_text(render_alembic_migration(bundle, revision, datetime.now(timezone.utc).isoformat(), down_revision=down_revision), encoding="utf-8")
     review_path = out_dir / f"schemaflow_run_{ts}_review.md"
     review_path.write_text(render_review_checklist(bundle, out_path.resolve(), SCHEMAFLOW_TRACE_GROUP_ID, PROMPTFOO_LATEST_JSON.resolve(), migration_path.resolve()), encoding="utf-8")
     print("Alembic migration:", migration_path.resolve())
     print("Review checklist:", review_path.resolve())
+    if (bundle.get("policy") or {}).get("requires_approval"):
+        print("\n" + "=" * 60)
+        print("APPROVAL REQUIRED (destructive operations detected)")
+        print("=" * 60)
+        print(f'Grant:  uv run python approve.py grant "{out_path.resolve()}" --approver <name> --reason "<reason>"')
+        print(f'Verify: uv run python approve.py verify "{out_path.resolve()}"')
     pretty({"title": change_json.get("title"), "target": ".".join(x for x in [change_json.get("target_schema"), change_json.get("target_table")] if x), "rag_hits": len(rag_file_search_results), "plan_steps": len(plan_json.get("plan_steps", [])), "valid": bundle["validation"]["valid"], "issues": bundle["validation"]["issues"]})
 
 

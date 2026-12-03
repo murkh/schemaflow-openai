@@ -26,6 +26,13 @@ SQL_TEMPLATE_PATH = os.getenv("SCHEMAFLOW_SQL_TEMPLATE_PATH") or None
 SQLFLUFF_CONFIG_PATH = Path(__file__).resolve().parent.parent / ".sqlfluff"
 SQL_MAX_RETRIES = max(0, int(os.getenv("SCHEMAFLOW_SQL_MAX_RETRIES", "1")))
 ENVIRONMENTS = [e.strip() for e in os.getenv("SCHEMAFLOW_ENVIRONMENTS", "dev,staging,prod").split(",") if e.strip()]
+ALEMBIC_CONFIG_PATH = os.getenv("SCHEMAFLOW_ALEMBIC_CONFIG") or None
+ALEMBIC_SCRIPT_LOCATION = os.getenv("SCHEMAFLOW_ALEMBIC_SCRIPT_LOCATION") or None
+OPENLINEAGE_URL = os.getenv("SCHEMAFLOW_OPENLINEAGE_URL") or None
+OPENLINEAGE_NAMESPACE = os.getenv("SCHEMAFLOW_OPENLINEAGE_NAMESPACE", "default")
+LINEAGE_JSON_PATH = os.getenv("SCHEMAFLOW_LINEAGE_JSON_PATH") or None
+OPENLINEAGE_DEPTH = max(1, int(os.getenv("SCHEMAFLOW_OPENLINEAGE_DEPTH", "2")))
+APPROVAL_SECRET = os.getenv("SCHEMAFLOW_APPROVAL_SECRET") or None
 
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")

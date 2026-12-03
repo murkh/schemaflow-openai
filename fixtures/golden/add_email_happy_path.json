@@ -118,6 +118,7 @@
     "impacted_objects_well_formed": true,
     "catalog_target_exists": true,
     "catalog_added_columns_absent": true,
+    "lineage_downstream_covered": true,
     "plan_sections_populated": true,
     "data_type_propagated_to_sql": true,
     "nullability_matches_request": true,

@@ -82,6 +82,13 @@ SCHEMAFLOW_PDF_PATH=docs/ifd.pdf
 | `SCHEMAFLOW_ENVIRONMENTS` | `dev,staging,prod` | Comma-separated rollout environments for the generated deployment plan |
 | `SCHEMAFLOW_SQL_MAX_RETRIES` | `1` | Max Stage 4 self-repair retries when deterministic guardrails or Postgres dry-run fail |
 | `SCHEMAFLOW_TEST_PG_DSN` | unset | Optional throwaway Postgres DSN to enable DB dry-run checks in `test_schemaflow.py` |
+| `SCHEMAFLOW_ALEMBIC_CONFIG` | unset | Optional path to `alembic.ini` to auto-resolve `down_revision` from Alembic heads |
+| `SCHEMAFLOW_ALEMBIC_SCRIPT_LOCATION` | unset | Optional path to an Alembic scripts directory (alternative to `SCHEMAFLOW_ALEMBIC_CONFIG`) |
+| `SCHEMAFLOW_OPENLINEAGE_URL` | unset | Optional Marquez base URL for OpenLineage upstream/downstream lookup (e.g. `http://localhost:5000`) |
+| `SCHEMAFLOW_OPENLINEAGE_NAMESPACE` | `default` | OpenLineage dataset namespace used with `SCHEMAFLOW_OPENLINEAGE_URL` |
+| `SCHEMAFLOW_LINEAGE_JSON_PATH` | unset | Optional local OpenLineage RunEvent/Marquez graph JSON file (primary source or fallback if URL fails) |
+| `SCHEMAFLOW_OPENLINEAGE_DEPTH` | `2` | Max graph traversal hops for upstream/downstream OpenLineage lookup |
+| `SCHEMAFLOW_APPROVAL_SECRET` | unset | Optional HMAC-SHA256 secret for signing and verifying local approval records (`approve.py`) |
 
 Set only one of `SCHEMAFLOW_PDF_PATH` and `SCHEMAFLOW_VECTOR_STORE_ID`. Without either, the pipeline runs without RAG. A vector store you supply through `SCHEMAFLOW_VECTOR_STORE_ID` is never deleted.
 
@@ -100,7 +107,19 @@ echo "Add COLOR_CODE VARCHAR(10) to ODS.ODS_PLIM_STYLE as nullable." | uv run py
 The output prints each stage, the guardrail results (`PASS`/`FAIL` per check) and a summary. Each run writes:
 - Full bundle JSON: `artifacts/runs/schemaflow_run_<UTC timestamp>.json`
 - Human review checklist: `artifacts/runs/schemaflow_run_<UTC timestamp>_review.md`
-- Alembic migration draft: `artifacts/migrations/<revision>_<slug>.py` (wrapping `CONCURRENTLY` statements in `op.get_context().autocommit_block()`)
+- Alembic migration draft: `artifacts/migrations/<revision>_<slug>.py` (wrapping `CONCURRENTLY` statements in `op.get_context().autocommit_block()`, with `down_revision` auto-resolved if `SCHEMAFLOW_ALEMBIC_CONFIG` or `SCHEMAFLOW_ALEMBIC_SCRIPT_LOCATION` is set)
+
+### Approvals
+
+When destructive SQL is detected (`policy.requires_approval = true`), record and verify a local approval against the saved run bundle:
+
+```bash
+uv run python approve.py grant artifacts/runs/schemaflow_run_<ts>.json --approver alice --reason "CHG-123"
+uv run python approve.py verify artifacts/runs/schemaflow_run_<ts>.json
+uv run python approve.py status artifacts/runs/schemaflow_run_<ts>.json
+```
+
+Set `SCHEMAFLOW_APPROVAL_SECRET` to sign and verify approval records with HMAC-SHA256.
 
 ### Promptfoo eval
 
@@ -129,13 +148,17 @@ These are plain `assert` checks covering JSON parsing, trace metadata, models, P
 ```text
 main.py                 CLI: run the pipeline, save artifact + deliverables, run guardrails
 eval.py                 CLI + Promptfoo provider/assertion entrypoints
+approve.py              CLI: grant, verify, and inspect local approval records
 test_schemaflow.py      Offline assert-based tests (plus optional DB dry-run checks)
 .sqlfluff               Repo-root Postgres sqlfluff configuration
 fixtures/golden/        Recorded run bundles + expected check results
 schemaflow/
   config.py             Env loading, model, OpenAI client, trace group
+  alembic_heads.py      Alembic head auto-resolution for migration down_revision
+  approval.py           Local SHA-256 / HMAC-SHA256 approval gate for destructive changes
   catalog.py            Live Postgres catalog lookup and transactional dry-run
   deliverables.py       Alembic migration, deployment plan, and review checklist renderers
+  lineage.py            OpenLineage lineage lookup (Marquez HTTP API + local JSON fallback)
   pipeline.py           Stage prompts, parse_change(), generate_sql_with_repair(), run_flow()
   models.py             Pydantic output schemas for each stage
   runner.py             Agent runners (JSON and text output)

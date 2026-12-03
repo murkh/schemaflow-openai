@@ -1,10 +1,19 @@
+from .alembic_heads import resolve_alembic_head
+from .approval import bundle_digest, default_approval_path, grant_approval, sign_approval, verify_approval
 from .config import (
     AGENTS_SDK_VERSION,
+    ALEMBIC_CONFIG_PATH,
+    ALEMBIC_SCRIPT_LOCATION,
+    APPROVAL_SECRET,
     DELETE_VECTOR_STORE_AFTER_RUN,
     MODEL,
     PDF_PATH,
     DRYRUN_DSN,
     ENVIRONMENTS,
+    LINEAGE_JSON_PATH,
+    OPENLINEAGE_DEPTH,
+    OPENLINEAGE_NAMESPACE,
+    OPENLINEAGE_URL,
     PG_DSN,
     RAG_MAX_RESULTS,
     RAG_VECTOR_STORE_ID,
@@ -21,6 +30,7 @@ from .guardrails import (
     catalog_checks,
     destructive_policy,
     dry_run_checks,
+    lineage_checks,
     lint_sql,
     post_artifact_checks,
     pre_promptfoo_checks,
@@ -31,6 +41,7 @@ from .guardrails import (
     stages_1_2_checks,
     stages_3_4_checks,
 )
+from .lineage import fetch_marquez_lineage, load_openlineage_json, resolve_lineage
 from .statements import split_rollback, split_statements, strip_sql_comments
 from .models import (
     CHANGE_OUTPUT_SCHEMA,

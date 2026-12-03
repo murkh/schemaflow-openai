@@ -41,7 +41,7 @@ all_change = {"target_schema": None, "target_table": None, "scope": "all_tables"
 assert all(_ok(all_change, {"impacted_objects": [{"type": "table", "name": "all tables with int PKs", "reason": "x"}]}).values())
 assert not _ok({**all_change, "operations": []}, good_impact)["parse_output_well_formed"]
 assert not _ok(all_change, {"impacted_objects": []})["impact_includes_target"]
-assert _ok(None, None) == {"parse_output_well_formed": False, "impact_includes_target": False, "impacted_objects_well_formed": True, "catalog_target_exists": True, "catalog_added_columns_absent": True}
+assert _ok(None, None) == {"parse_output_well_formed": False, "impact_includes_target": False, "impacted_objects_well_formed": True, "catalog_target_exists": True, "catalog_added_columns_absent": True, "lineage_downstream_covered": True}
 from schemaflow.guardrails import catalog_checks
 
 
@@ -215,6 +215,7 @@ import types
 from schemaflow.deliverables import REVIEW_SECTIONS, deployment_plan, render_alembic_migration, render_review_checklist
 from schemaflow.pipeline import assemble_bundle
 
+_orig_alembic = sys.modules.get("alembic")
 _alembic = types.ModuleType("alembic")
 _executed = []
 @contextlib.contextmanager
@@ -291,7 +292,10 @@ exec(compile(render_alembic_migration({**_cb, "sql_formatted": "-- nothing to do
 _executed.clear()
 _ns["upgrade"]()
 assert _executed == []  # comment-only forward SQL renders `pass`, still compiles
-del sys.modules["alembic"]
+if _orig_alembic is None:
+    sys.modules.pop("alembic", None)
+else:
+    sys.modules["alembic"] = _orig_alembic
 
 from schemaflow.guardrails import dry_run_checks
 
@@ -374,4 +378,179 @@ assert _sql_out == _bad_sql and _hist == [] and len(_calls) == 1
 
 _repaired_review = render_review_checklist({**_cb, "sql_repair": {"attempts": 1, "retried": True, "history": _hist}}, "run.json", "group-1", "pf.json", "mig.py")
 assert "SQL self-repair ran 1 retry attempt(s)" in _repaired_review
+
+# Phase 2: Alembic head auto-resolution
+from schemaflow.alembic_heads import resolve_alembic_head
+
+assert resolve_alembic_head() is None
+for _args, _exc in [
+    (("a.ini", "dirs"), ValueError),
+    (("missing_alembic.ini", None), FileNotFoundError),
+    ((None, "missing_script_dir"), FileNotFoundError),
+]:
+    try:
+        resolve_alembic_head(*_args)
+        raise AssertionError(f"resolve_alembic_head{_args} should raise {_exc.__name__}")
+    except _exc:
+        pass
+
+with tempfile.TemporaryDirectory() as _d:
+    _root = Path(_d)
+    _mig_dir = _root / "migrations"
+    _ver_dir = _mig_dir / "versions"
+    _ver_dir.mkdir(parents=True)
+    assert resolve_alembic_head(script_location=str(_mig_dir)) is None
+
+    (_ver_dir / "rev1.py").write_text(
+        'revision = "rev1"\ndown_revision = None\ndef upgrade(): pass\ndef downgrade(): pass\n',
+        encoding="utf-8",
+    )
+    (_ver_dir / "rev2.py").write_text(
+        'revision = "rev2"\ndown_revision = "rev1"\ndef upgrade(): pass\ndef downgrade(): pass\n',
+        encoding="utf-8",
+    )
+    assert resolve_alembic_head(script_location=str(_mig_dir)) == "rev2"
+
+    _ini = _root / "alembic.ini"
+    _ini.write_text("[alembic]\nscript_location = migrations\n", encoding="utf-8")
+    assert resolve_alembic_head(config_path=str(_ini)) == "rev2"
+
+    (_ver_dir / "rev2b.py").write_text(
+        'revision = "rev2b"\ndown_revision = "rev1"\ndef upgrade(): pass\ndef downgrade(): pass\n',
+        encoding="utf-8",
+    )
+    try:
+        resolve_alembic_head(script_location=str(_mig_dir))
+        raise AssertionError("multiple heads must raise RuntimeError")
+    except RuntimeError as _exc:
+        assert "Multiple Alembic heads" in str(_exc)
+
+_mig_with_head = render_alembic_migration(_cb, "newrev123", "2026-12-03T00:00:00+00:00", down_revision="rev2")
+assert "Revises: rev2" in _mig_with_head and "down_revision = 'rev2'" in _mig_with_head and "ponytail:" not in _mig_with_head
+
+# Phase 2: OpenLineage lineage graph + guardrails
+from schemaflow.guardrails import lineage_checks
+from schemaflow.lineage import load_openlineage_json, resolve_lineage
+
+with tempfile.TemporaryDirectory() as _d:
+    _ol_events = Path(_d) / "events.json"
+    _ol_events.write_text(
+        json.dumps([
+            {
+                "eventType": "COMPLETE",
+                "job": {"namespace": "etl", "name": "ingest_orders"},
+                "inputs": [{"namespace": "pg", "name": "raw.orders"}],
+                "outputs": [{"namespace": "pg", "name": "sales.orders"}],
+            },
+            {
+                "eventType": "COMPLETE",
+                "job": {"namespace": "etl", "name": "build_mart"},
+                "inputs": [{"namespace": "pg", "name": "sales.orders"}],
+                "outputs": [{"namespace": "pg", "name": "mart.v_orders"}],
+            },
+        ]),
+        encoding="utf-8",
+    )
+    _lin = load_openlineage_json(str(_ol_events), "sales.orders", depth=2)
+    assert _lin["source"] == "openlineage_json"
+    assert any(n["name"] == "raw.orders" and n["type"] == "dataset" for n in _lin["upstream"])
+    assert any(n["name"] == "mart.v_orders" and n["type"] == "dataset" for n in _lin["downstream"])
+    assert {"source": "sales.orders", "target": "ingest_orders"} not in _lin["edges"]
+    assert {"source": "sales.orders", "target": "build_mart"} in _lin["edges"]
+
+    _mq_file = Path(_d) / "marquez.json"
+    _mq_file.write_text(
+        json.dumps({
+            "graph": [
+                {
+                    "id": "dataset:default:sales.orders",
+                    "type": "DATASET",
+                    "data": {"name": "sales.orders", "namespace": "default"},
+                    "outEdges": [{"origin": "dataset:default:sales.orders", "destination": "job:default:build_mart"}],
+                },
+                {
+                    "id": "job:default:build_mart",
+                    "type": "JOB",
+                    "data": {"name": "build_mart", "namespace": "default"},
+                    "outEdges": [{"origin": "job:default:build_mart", "destination": "dataset:default:mart.v_orders"}],
+                },
+                {
+                    "id": "dataset:default:mart.v_orders",
+                    "type": "DATASET",
+                    "data": {"name": "mart.v_orders", "namespace": "default"},
+                    "inEdges": [{"origin": "job:default:build_mart", "destination": "dataset:default:mart.v_orders"}],
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    _mq_lin = load_openlineage_json(str(_mq_file), "sales.orders", depth=2)
+    assert any(n["name"] == "mart.v_orders" for n in _mq_lin["downstream"])
+
+    _fb_lin = resolve_lineage("sales.orders", openlineage_url="http://127.0.0.1:1", json_path=str(_ol_events), depth=2)
+    assert _fb_lin["source"] == "openlineage_json"
+
+    try:
+        resolve_lineage("sales.orders", openlineage_url="http://127.0.0.1:1")
+        raise AssertionError("unreachable Marquez without fallback must raise RuntimeError")
+    except RuntimeError:
+        pass
+
+assert lineage_checks({}, None)[0]["ok"] and "(skipped)" in lineage_checks({}, None)[0]["detail"]
+assert lineage_checks({"impacted_objects": [{"type": "view", "name": "mart.v_orders", "reason": "x"}]}, _lin)[0]["ok"]
+assert not lineage_checks({"impacted_objects": [{"type": "table", "name": "sales.orders", "reason": "x"}]}, _lin)[0]["ok"]
+_lin_review = render_review_checklist({**_cb, "lineage": _lin}, "run.json", "group-1", "pf.json", "mig.py")
+assert "lineage_downstream_covered" in _lin_review and "mart.v_orders" in _lin_review
+
+# Phase 2: Local approval gate + approve.py CLI
+import subprocess
+from schemaflow.approval import bundle_digest, default_approval_path, grant_approval, verify_approval
+
+_safe_bundle = {
+    "change_json": {"title": "safe"},
+    "sql": "ALTER TABLE sales.orders ADD COLUMN note TEXT;",
+    "rollback_sql": "ALTER TABLE sales.orders DROP COLUMN note;",
+    "policy": {"destructive_ops": [], "requires_approval": False},
+    "validation": {"valid": True, "issues": []},
+}
+assert verify_approval(_safe_bundle)["ok"] and "(skipped)" in verify_approval(_safe_bundle)["detail"]
+
+_destr_bundle = {
+    "change_json": {"title": "drop old view"},
+    "sql": "DROP VIEW IF EXISTS mart.v_old;\n-- === ROLLBACK ===\n-- none",
+    "rollback_sql": "-- none",
+    "policy": {"destructive_ops": [{"kind": "drop", "statement": "DROP VIEW IF EXISTS mart.v_old", "requested": True}], "requires_approval": True},
+    "validation": {"valid": True, "issues": []},
+}
+assert not verify_approval(_destr_bundle)["ok"]
+
+with tempfile.TemporaryDirectory() as _d:
+    _art = Path(_d) / "run.json"
+    _art.write_text(json.dumps({**_destr_bundle, "validation": {"valid": False, "issues": ["bad"]}}), encoding="utf-8")
+    try:
+        grant_approval(_art, "alice", "CHG-101")
+        raise AssertionError("invalid bundle must refuse approval without force=True")
+    except ValueError:
+        pass
+
+    _art.write_text(json.dumps(_destr_bundle), encoding="utf-8")
+    _ap_path, _rec = grant_approval(_art, "alice", "CHG-101", secret="topsecret")
+    assert _ap_path == default_approval_path(_art) and _rec["signature"]
+    assert verify_approval(_destr_bundle, _ap_path, secret="topsecret")["ok"]
+    assert not verify_approval(_destr_bundle, _ap_path, secret="wrong")["ok"]
+    assert not verify_approval({**_destr_bundle, "sql": "TRUNCATE sales.orders;"}, _ap_path, secret="topsecret")["ok"]
+
+    _cli_env = {**os.environ, "SCHEMAFLOW_APPROVAL_SECRET": "cli-secret"}
+    _v_fail = subprocess.run([sys.executable, "approve.py", "verify", str(_art)], env=_cli_env, capture_output=True, text=True)
+    assert _v_fail.returncode == 1
+    _g_ok = subprocess.run([sys.executable, "approve.py", "grant", str(_art), "--approver", "bob", "--reason", "CHG-202"], env=_cli_env, capture_output=True, text=True)
+    assert _g_ok.returncode == 0, _g_ok.stderr
+    _v_ok = subprocess.run([sys.executable, "approve.py", "verify", str(_art)], env=_cli_env, capture_output=True, text=True)
+    assert _v_ok.returncode == 0, _v_ok.stdout
+    _s_ok = subprocess.run([sys.executable, "approve.py", "status", str(_art)], env=_cli_env, capture_output=True, text=True)
+    assert _s_ok.returncode == 0 and "Requires approval: True" in _s_ok.stdout
+
+_destr_review = render_review_checklist({**_cb, **_destr_bundle}, "run.json", "group-1", "pf.json", "mig.py")
+assert "approve.py grant run.json" in _destr_review and "approve.py verify run.json" in _destr_review
+assert any("approve.py verify" in g for g in deployment_plan(_destr_bundle, ["dev", "prod"])[1]["gates"])
 print("ok")

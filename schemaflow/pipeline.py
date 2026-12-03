@@ -8,6 +8,10 @@ from .catalog import fetch_table_catalog
 from .config import (
     DRYRUN_DSN,
     ENVIRONMENTS,
+    LINEAGE_JSON_PATH,
+    OPENLINEAGE_DEPTH,
+    OPENLINEAGE_NAMESPACE,
+    OPENLINEAGE_URL,
     PG_DSN,
     RAG_MAX_RESULTS,
     SCHEMAFLOW_TRACE_GROUP_ID,
@@ -25,6 +29,7 @@ from .guardrails import (
     run_stages_3_4_guardrails,
     stages_3_4_checks,
 )
+from .lineage import resolve_lineage
 from .models import CHANGE_OUTPUT_SCHEMA, IMPACT_OUTPUT_SCHEMA, PLAN_OUTPUT_SCHEMA
 from .runner import run_schemaflow_json_agent, run_schemaflow_text_agent
 from .statements import split_rollback
@@ -145,6 +150,25 @@ def fetch_catalog(change_json):
     return catalog
 
 
+def fetch_lineage(change_json):
+    """OpenLineage graph for single-table requests when URL or JSON path is set; None otherwise."""
+    schema, table = change_json.get("target_schema"), change_json.get("target_table")
+    if (not OPENLINEAGE_URL and not LINEAGE_JSON_PATH) or change_json.get("scope") == "all_tables" or not (schema and table):
+        print("No lineage lookup (needs SCHEMAFLOW_OPENLINEAGE_URL or SCHEMAFLOW_LINEAGE_JSON_PATH and a single schema.table target).")
+        return None
+    target = f"{schema}.{table}"
+    with trace("SchemaFlow Lineage Lookup", group_id=SCHEMAFLOW_TRACE_GROUP_ID, metadata={"stage": "lineage_lookup"}):
+        lineage = resolve_lineage(
+            target,
+            openlineage_url=OPENLINEAGE_URL,
+            namespace=OPENLINEAGE_NAMESPACE,
+            json_path=LINEAGE_JSON_PATH,
+            depth=OPENLINEAGE_DEPTH,
+        )
+        trace_function_result("Lineage fetched", input_obj={"target": target, "namespace": OPENLINEAGE_NAMESPACE}, output_obj=lineage)
+    return lineage
+
+
 def _sql_repair_failures(change_text, change_json, plan_json, sql_text, dry_run_dsn):
     checks = stages_3_4_checks(change_text, change_json, plan_json, sql_text) + dry_run_checks(dry_run_dsn, sql_text)
     return [f"{c['name']}: {c['detail']}" for c in checks if not c["ok"] and c["name"] != "plan_sections_populated"]
@@ -198,9 +222,11 @@ def run_flow(change_text, rag_vector_store_id):
     change_json = parse_change(change_text)
     catalog = fetch_catalog(change_json)
     catalog_part = ["CATALOG_JSON (live Postgres catalog; authoritative for existing columns, types, indexes, dependent views):\n" + json.dumps(catalog, ensure_ascii=False)] if catalog else []
+    lineage = fetch_lineage(change_json)
+    lineage_part = ["LINEAGE_JSON (OpenLineage upstream/downstream dependencies for target):\n" + json.dumps(lineage, ensure_ascii=False)] if lineage else []
 
     # Stage 2 - Impact Analysis
-    impact_user_parts = ["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), *catalog_part]
+    impact_user_parts = ["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), *catalog_part, *lineage_part]
     impact_tools = []
     if rag_vector_store_id:
         impact_tools.append(FileSearchTool(vector_store_ids=[rag_vector_store_id], max_num_results=RAG_MAX_RESULTS, include_search_results=True))
@@ -217,7 +243,7 @@ def run_flow(change_text, rag_vector_store_id):
         impact_json.setdefault("assumptions", [])
 
     # Stage 3 - Execution Plan
-    plan_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "IMPACT_JSON:\n" + json.dumps(impact_json, ensure_ascii=False), *catalog_part])
+    plan_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "IMPACT_JSON:\n" + json.dumps(impact_json, ensure_ascii=False), *catalog_part, *lineage_part])
     plan_json, _ = run_schemaflow_json_agent(name="SchemaFlow Plan Agent", instructions=PLAN_SYSTEM, prompt=plan_user, output_schema=PLAN_OUTPUT_SCHEMA, workflow_name="SchemaFlow Stage 3 Execution Plan", metadata={"stage": "execution_plan"})
     if isinstance(plan_json, dict):
         plan_json.setdefault("plan_steps", [])
@@ -228,14 +254,14 @@ def run_flow(change_text, rag_vector_store_id):
     # Stage 4 - SQL Generation (with bounded self-repair)
     sql_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "PLAN_JSON:\n" + json.dumps(plan_json, ensure_ascii=False), *catalog_part, *org_part])
     sql_text, repair_history = generate_sql_with_repair(change_text, change_json, plan_json, sql_user)
-    return assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog, rag_vector_store_id, rag_file_search_results, sql_repair=repair_history)
+    return assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog, rag_vector_store_id, rag_file_search_results, sql_repair=repair_history, lineage=lineage)
 
 
-def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog=None, rag_vector_store_id=None, rag_file_search_results=(), sql_repair=()):
+def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog=None, rag_vector_store_id=None, rag_file_search_results=(), sql_repair=(), lineage=None):
     """Deterministic tail of the flow (guardrails, lint/format, policy, deployment plan). Golden fixtures replay recorded LLM outputs through it."""
     rag_file_search_results = list(rag_file_search_results)
     repair_history = list(sql_repair)
-    passed_12, checks_12 = run_stages_1_2_guardrails(change_json, impact_json, catalog)
+    passed_12, checks_12 = run_stages_1_2_guardrails(change_json, impact_json, catalog, lineage)
     passed_34, checks_34 = run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text, DRYRUN_DSN)
     forward_sql, rollback_sql = split_rollback(sql_text or "")
     sqlfluff_config = str(SQLFLUFF_CONFIG_PATH) if SQLFLUFF_CONFIG_PATH.exists() else None
@@ -250,6 +276,7 @@ def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, 
             "summary": {"impact_risks": impact_json.get("risks", []), "rag_hits": len(rag_file_search_results)},
             "rag": {"vector_store_id": rag_vector_store_id, "file_search_results": rag_file_search_results},
             "catalog": catalog,
+            "lineage": lineage,
             "change_json": change_json,
             "impact_json": impact_json,
             "plan": plan_json,

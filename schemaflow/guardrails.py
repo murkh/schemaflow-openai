@@ -75,7 +75,48 @@ def catalog_checks(change_json, catalog):
     ]
 
 
-def stages_1_2_checks(change_json, impact_json, catalog=None):
+def _dataset_covered(dataset_name, impacted_names):
+    ds_l = dataset_name.strip().lower()
+    return any(
+        imp == ds_l or imp.endswith("." + ds_l) or ds_l.endswith("." + imp)
+        for imp in impacted_names
+        if imp
+    )
+
+
+def lineage_checks(impact_json, lineage):
+    if lineage is None:
+        return [{
+            "name": "lineage_downstream_covered",
+            "ok": True,
+            "detail": "no lineage configured (SCHEMAFLOW_OPENLINEAGE_URL / SCHEMAFLOW_LINEAGE_JSON_PATH unset) (skipped)",
+        }]
+    downstream = [
+        n["name"]
+        for n in (lineage.get("downstream") or [])
+        if isinstance(n, dict) and n.get("type") == "dataset" and n.get("name")
+    ]
+    if not downstream:
+        return [{
+            "name": "lineage_downstream_covered",
+            "ok": True,
+            "detail": "no downstream datasets in lineage graph",
+        }]
+    impacted = (impact_json.get("impacted_objects") if isinstance(impact_json, dict) else None) or []
+    impacted_names = [(o.get("name") or "").strip().lower() for o in impacted if isinstance(o, dict) and o.get("name")]
+    missing = [d for d in downstream if not _dataset_covered(d, impacted_names)]
+    return [{
+        "name": "lineage_downstream_covered",
+        "ok": not missing,
+        "detail": (
+            f"missing downstream dataset(s) in impact_json: {missing[:5]}"
+            if missing
+            else f"all {len(downstream)} downstream dataset(s) covered"
+        ),
+    }]
+
+
+def stages_1_2_checks(change_json, impact_json, catalog=None, lineage=None):
     change = change_json if isinstance(change_json, dict) else {}
     target_schema = (change.get("target_schema") or "").strip()
     target_table = (change.get("target_table") or "").strip()
@@ -104,6 +145,7 @@ def stages_1_2_checks(change_json, impact_json, catalog=None):
             "detail": "all populated" if not malformed else f"missing fields at indices {malformed[:5]}",
         },
         *catalog_checks(change, catalog),
+        *lineage_checks(impact_json, lineage),
     ]
 
 
@@ -238,8 +280,8 @@ def _run_guardrails(label, stage, checks):
     return passed, checks
 
 
-def run_stages_1_2_guardrails(change_json, impact_json, catalog=None):
-    return _run_guardrails("Stages 1-2", "stages_1_2_guardrails", stages_1_2_checks(change_json, impact_json, catalog))
+def run_stages_1_2_guardrails(change_json, impact_json, catalog=None, lineage=None):
+    return _run_guardrails("Stages 1-2", "stages_1_2_guardrails", stages_1_2_checks(change_json, impact_json, catalog, lineage))
 
 
 def _concurrently_note(sql):
