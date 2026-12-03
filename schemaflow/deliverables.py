@@ -1,8 +1,8 @@
 """Pure renderers for run deliverables: Alembic migration, deployment plan, human review checklist."""
 import re
 
-from .guardrails import UPDATE_STMT_RE, split_rollback, strip_sql_comments
-from .statements import concurrent_segments
+from .guardrails import UPDATE_STMT_RE
+from .statements import concurrent_segments, split_rollback, split_statements, strip_sql_comments
 
 REVIEW_SECTIONS = [
     "Target schema and table",
@@ -108,7 +108,11 @@ def deployment_plan(bundle, envs):
 
 
 def _statements(sql, pattern):
-    return [" ".join(s.split())[:200] for s in strip_sql_comments(sql).split(";") if re.search(pattern, s, re.I)]
+    return [
+        " ".join(clean.split())[:200]
+        for s in split_statements(sql)
+        if (clean := strip_sql_comments(s)) and re.search(pattern, clean, re.I)
+    ]
 
 
 def render_review_checklist(bundle, artifact_path, trace_group_id, promptfoo_results_path, migration_path=None):
@@ -130,6 +134,11 @@ def render_review_checklist(bundle, artifact_path, trace_group_id, promptfoo_res
     def code(values, empty):
         return [f"- [ ] `{v}`" for v in values] or [f"- [ ] {empty}"]
 
+    sql_repair = bundle.get("sql_repair") or {}
+    validation_issues = items(validation.get("issues") or [], "none")
+    if sql_repair.get("retried"):
+        validation_issues.append(f"- [ ] SQL self-repair ran {sql_repair.get('attempts', 0)} retry attempt(s)")
+
     target = "<all tables>" if change.get("scope") == "all_tables" else ".".join(x for x in [change.get("target_schema"), change.get("target_table")] if x) or "<none parsed>"
     body = {
         "Target schema and table": [f"- [ ] Parsed target: `{target}` (scope `{change.get('scope')}`)", check("parse_output_well_formed"), check("catalog_target_exists")],
@@ -145,7 +154,7 @@ def render_review_checklist(bundle, artifact_path, trace_group_id, promptfoo_res
         "SQL dialect compatibility": [check("sql_parses_as_postgres"), check("sql_executes_on_postgres"), f"- [ ] sqlfluff lint findings: {len(bundle.get('sql_lint') or [])} (style; see run JSON `sql_lint`)"],
         "Destructive-change policy": [check("no_unrequested_destructive_sql"), f"- [ ] requires approval: {bool(policy.get('requires_approval'))}"]
         + [f"- [ ] {o['kind']} ({'requested' if o['requested'] else 'UNREQUESTED'}): `{o['statement']}`" for o in policy.get("destructive_ops") or []],
-        "Validation issues": items(validation.get("issues") or [], "none"),
+        "Validation issues": validation_issues,
         "Trace": [f"- [ ] Trace group `{trace_group_id}` — https://platform.openai.com/traces"],
         "Saved artifacts": [f"- [ ] Run JSON: `{artifact_path}`"] + ([f"- [ ] Alembic migration: `{migration_path}`"] if migration_path else []),
         "Promptfoo eval results": [f"- [ ] `{promptfoo_results_path}` (run `uv run python eval.py <change.txt>` if missing or stale)"],

@@ -5,12 +5,29 @@ import sqlfluff
 from agents import FileSearchTool, trace
 
 from .catalog import fetch_table_catalog
-from .config import DRYRUN_DSN, ENVIRONMENTS, PG_DSN, RAG_MAX_RESULTS, SCHEMAFLOW_TRACE_GROUP_ID, SQL_TEMPLATE_PATH
+from .config import (
+    DRYRUN_DSN,
+    ENVIRONMENTS,
+    PG_DSN,
+    RAG_MAX_RESULTS,
+    SCHEMAFLOW_TRACE_GROUP_ID,
+    SQL_MAX_RETRIES,
+    SQL_TEMPLATE_PATH,
+    SQLFLUFF_CONFIG_PATH,
+)
 from .deliverables import deployment_plan
 from .file_search import agent_file_search_results
-from .guardrails import destructive_policy, lint_sql, run_stages_1_2_guardrails, run_stages_3_4_guardrails, split_rollback
+from .guardrails import (
+    destructive_policy,
+    dry_run_checks,
+    lint_sql,
+    run_stages_1_2_guardrails,
+    run_stages_3_4_guardrails,
+    stages_3_4_checks,
+)
 from .models import CHANGE_OUTPUT_SCHEMA, IMPACT_OUTPUT_SCHEMA, PLAN_OUTPUT_SCHEMA
 from .runner import run_schemaflow_json_agent, run_schemaflow_text_agent
+from .statements import split_rollback
 from .tracing import trace_function_result
 
 
@@ -81,6 +98,8 @@ Output a SINGLE plaintext script with FIVE sections in order:
 5) -- === ROLLBACK ===
 Rules:
 - PostgreSQL dialect.
+- Order statements so every ALTER TABLE ... ADD COLUMN executes before any UPDATE, INSERT, index, or view referencing the new column.
+- When the change request asks to backfill or source a new column from another table, include an executable UPDATE on the target table to populate existing rows (not only a downstream view JOIN), ordered after the ALTER TABLE.
 - Prefer idempotent DDL where possible.
 - Propagate requested changes through downstream layers.
 - Include concise assumptions as comments.
@@ -126,6 +145,53 @@ def fetch_catalog(change_json):
     return catalog
 
 
+def _sql_repair_failures(change_text, change_json, plan_json, sql_text, dry_run_dsn):
+    checks = stages_3_4_checks(change_text, change_json, plan_json, sql_text) + dry_run_checks(dry_run_dsn, sql_text)
+    return [f"{c['name']}: {c['detail']}" for c in checks if not c["ok"] and c["name"] != "plan_sections_populated"]
+
+
+def generate_sql_with_repair(
+    change_text,
+    change_json,
+    plan_json,
+    sql_user,
+    *,
+    sql_agent=None,
+    dry_run_dsn=DRYRUN_DSN,
+    max_retries=None,
+):
+    """Run Stage 4 SQL generation with a bounded self-repair retry loop on deterministic/dry-run failures."""
+    retries = SQL_MAX_RETRIES if max_retries is None else max(0, max_retries)
+    if sql_agent is None:
+        def sql_agent(prompt, attempt):
+            workflow = "SchemaFlow Stage 4 SQL Generation" if attempt == 0 else "SchemaFlow Stage 4 SQL Repair"
+            metadata = {"stage": "sql_generation"} if attempt == 0 else {"stage": "sql_repair", "attempt": attempt}
+            text, _ = run_schemaflow_text_agent(
+                name="SchemaFlow SQL Agent",
+                instructions=SQL_SYSTEM,
+                prompt=prompt,
+                workflow_name=workflow,
+                metadata=metadata,
+            )
+            return text
+
+    repair_history = []
+    sql_text = sql_agent(sql_user, 0)
+    for attempt in range(1, retries + 1):
+        failures = _sql_repair_failures(change_text, change_json, plan_json, sql_text, dry_run_dsn)
+        if not failures:
+            break
+        repair_history.append({"attempt": attempt - 1, "issues": failures})
+        repair_prompt = "\n\n".join([
+            sql_user,
+            "PREVIOUS_SQL_DRAFT:\n" + (sql_text or ""),
+            "VALIDATION_FAILURES_TO_FIX:\n" + "\n".join(f"- {f}" for f in failures),
+            "Return the complete corrected 5-section Postgres SQL script fixing every listed failure.",
+        ])
+        sql_text = sql_agent(repair_prompt, attempt)
+    return sql_text, repair_history
+
+
 def run_flow(change_text, rag_vector_store_id):
     """Stages 1-4 + stage guardrails; returns the final bundle."""
     org_part = org_sql_conventions()  # read first: a bad template path fails before any LLM spend
@@ -159,18 +225,20 @@ def run_flow(change_text, rag_vector_store_id):
         plan_json.setdefault("postchecks", [])
         plan_json.setdefault("rollback", [])
 
-    # Stage 4 - SQL Generation
+    # Stage 4 - SQL Generation (with bounded self-repair)
     sql_user = "\n\n".join(["CHANGE_JSON:\n" + json.dumps(change_json, ensure_ascii=False), "PLAN_JSON:\n" + json.dumps(plan_json, ensure_ascii=False), *catalog_part, *org_part])
-    sql_text, _ = run_schemaflow_text_agent(name="SchemaFlow SQL Agent", instructions=SQL_SYSTEM, prompt=sql_user, workflow_name="SchemaFlow Stage 4 SQL Generation", metadata={"stage": "sql_generation"})
-    return assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog, rag_vector_store_id, rag_file_search_results)
+    sql_text, repair_history = generate_sql_with_repair(change_text, change_json, plan_json, sql_user)
+    return assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog, rag_vector_store_id, rag_file_search_results, sql_repair=repair_history)
 
 
-def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog=None, rag_vector_store_id=None, rag_file_search_results=()):
+def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, catalog=None, rag_vector_store_id=None, rag_file_search_results=(), sql_repair=()):
     """Deterministic tail of the flow (guardrails, lint/format, policy, deployment plan). Golden fixtures replay recorded LLM outputs through it."""
     rag_file_search_results = list(rag_file_search_results)
+    repair_history = list(sql_repair)
     passed_12, checks_12 = run_stages_1_2_guardrails(change_json, impact_json, catalog)
     passed_34, checks_34 = run_stages_3_4_guardrails(change_text, change_json, plan_json, sql_text, DRYRUN_DSN)
     forward_sql, rollback_sql = split_rollback(sql_text or "")
+    sqlfluff_config = str(SQLFLUFF_CONFIG_PATH) if SQLFLUFF_CONFIG_PATH.exists() else None
 
     validation = {
         "valid": passed_12 and passed_34,
@@ -186,9 +254,10 @@ def assemble_bundle(change_text, change_json, impact_json, plan_json, sql_text, 
             "impact_json": impact_json,
             "plan": plan_json,
             "sql": sql_text,
-            "sql_formatted": sqlfluff.fix(forward_sql, dialect="postgres"),
+            "sql_formatted": sqlfluff.fix(forward_sql, dialect="postgres", config_path=sqlfluff_config),
             "rollback_sql": rollback_sql,
             "sql_lint": [f"{code} L{line}: {desc}" for code, line, desc in lint_sql(forward_sql)],
+            "sql_repair": {"attempts": len(repair_history), "retried": bool(repair_history), "history": repair_history},
             "policy": destructive_policy(change_text, sql_text),
             "validation": validation,
         }

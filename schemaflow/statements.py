@@ -2,11 +2,24 @@
 import re
 
 from sqlglot.dialects.postgres import Postgres
+from sqlglot.errors import TokenError
 from sqlglot.tokens import TokenType
+
+_ROLLBACK_HEADER_RE = re.compile(r"^[ \t]*--[ \t]*=+[ \t]*ROLLBACK\b[^\n]*$", re.I | re.M)
 
 # Statements Postgres refuses inside a transaction block when they carry CONCURRENTLY:
 # CREATE/DROP INDEX, REINDEX, ALTER TABLE ... DETACH PARTITION. (REFRESH MATERIALIZED VIEW CONCURRENTLY is fine in a txn.)
 _CONCURRENT_LEADS = {"CREATE", "DROP", "REINDEX", "ALTER"}
+
+
+def split_rollback(sql):
+    """(forward_sql, rollback_sql) split at the '-- === ROLLBACK ===' section header; rollback is '' when absent."""
+    parts = _ROLLBACK_HEADER_RE.split(sql, maxsplit=1)
+    return parts[0], (parts[1] if len(parts) > 1 else "")
+
+
+def strip_sql_comments(sql):
+    return re.sub(r"--[^\n]*|/\*.*?\*/", "", sql, flags=re.S)
 
 
 def _statements(sql):
@@ -20,6 +33,16 @@ def _statements(sql):
     if start < len(sql):
         out.append((start, len(sql), tokens))
     return out
+
+
+def split_statements(sql):
+    """Split SQL into statement chunks using the Postgres tokenizer, falling back to ';' on TokenError."""
+    if not sql:
+        return []
+    try:
+        return [sql[start:end] for start, end, _ in _statements(sql)]
+    except TokenError:
+        return sql.split(";")
 
 
 def _concurrently_span(sql, tokens):

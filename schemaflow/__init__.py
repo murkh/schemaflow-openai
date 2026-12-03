@@ -9,6 +9,8 @@ from .config import (
     RAG_MAX_RESULTS,
     RAG_VECTOR_STORE_ID,
     SCHEMAFLOW_TRACE_GROUP_ID,
+    SQLFLUFF_CONFIG_PATH,
+    SQL_MAX_RETRIES,
     TRACE_INCLUDE_SENSITIVE_DATA,
     client,
 )
@@ -26,10 +28,10 @@ from .guardrails import (
     run_pre_promptfoo_guardrails,
     run_stages_1_2_guardrails,
     run_stages_3_4_guardrails,
-    split_rollback,
     stages_1_2_checks,
     stages_3_4_checks,
 )
+from .statements import split_rollback, split_statements, strip_sql_comments
 from .models import (
     CHANGE_OUTPUT_SCHEMA,
     IMPACT_OUTPUT_SCHEMA,
@@ -42,7 +44,16 @@ from .models import (
     PlanStepModel,
     SchemaFlowBaseModel,
 )
-from .pipeline import IMPACT_SYSTEM, PARSE_SYSTEM, PLAN_SYSTEM, SQL_SYSTEM, assemble_bundle, parse_change, run_flow
+from .pipeline import (
+    IMPACT_SYSTEM,
+    PARSE_SYSTEM,
+    PLAN_SYSTEM,
+    SQL_SYSTEM,
+    assemble_bundle,
+    generate_sql_with_repair,
+    parse_change,
+    run_flow,
+)
 from .promptfoo import (
     NPM_CACHE_DIR,
     PROMPTFOO_CACHE_DIR,

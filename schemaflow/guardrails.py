@@ -9,30 +9,17 @@ from agents import guardrail_span, trace
 from sqlglot import exp
 
 from .catalog import dry_run
-from .config import SCHEMAFLOW_TRACE_GROUP_ID
-from .statements import without_concurrently
+from .config import SCHEMAFLOW_TRACE_GROUP_ID, SQLFLUFF_CONFIG_PATH
+from .statements import split_rollback, split_statements, strip_sql_comments, without_concurrently
 from .tracing import flush_traces, trace_function_result
-
-
-_ROLLBACK_HEADER_RE = re.compile(r"^[ \t]*--[ \t]*=+[ \t]*ROLLBACK\b[^\n]*$", re.I | re.M)
-
-
-def split_rollback(sql):
-    """(forward_sql, rollback_sql) split at the '-- === ROLLBACK ===' section header; rollback is '' when absent."""
-    parts = _ROLLBACK_HEADER_RE.split(sql, maxsplit=1)
-    return parts[0], (parts[1] if len(parts) > 1 else "")
-
-
-def strip_sql_comments(sql):
-    return re.sub(r"--[^\n]*|/\*.*?\*/", "", sql, flags=re.S)
 
 
 # UPDATE [ONLY] table [[AS] alias] SET — table name required, so ON CONFLICT ... DO UPDATE SET never matches.
 UPDATE_STMT_RE = r"\bupdate\s+(?:only\s+)?[\w.\"]+(?:\s+(?:as\s+)?(?!set\b)\w+)?\s+set\b"
 
 # (kind, statement regex, change-text intent regex that makes it "requested").
-# ponytail: regex over comment-stripped statements (also sees DO bodies / EXECUTE strings, which sqlglot can't);
-# string literals containing ';' can mis-split. Move to a sqlfluff parse-tree walk if that bites.
+# ponytail: regex over comment-stripped statements (also sees DO bodies / EXECUTE strings, which sqlglot can't).
+# Move to a sqlfluff parse-tree walk if regex heuristics outgrow it.
 _DESTRUCTIVE = [
     ("drop", r"\bdrop\s+(?:table|column|index|view|materialized\s+view|schema|constraint|sequence)\b", r"\b(?:drop|remove|delete|deprecate|retire)"),
     ("truncate", r"\btruncate\b", r"\b(?:truncate|purge|wipe)"),
@@ -47,7 +34,8 @@ def destructive_policy(change_text, sql_text):
     """Destructive statements in the forward SQL, each marked requested/unrequested by the change text."""
     forward, _ = split_rollback(sql_text or "")
     ops = []
-    for stmt in strip_sql_comments(forward).split(";"):
+    for raw_stmt in split_statements(forward):
+        stmt = strip_sql_comments(raw_stmt)
         for kind, stmt_rx, intent_rx in _DESTRUCTIVE:
             if re.search(stmt_rx, stmt, re.I):
                 ops.append({"kind": kind, "statement": " ".join(stmt.split())[:120], "requested": bool(re.search(intent_rx, change_text or "", re.I))})
@@ -57,7 +45,8 @@ def destructive_policy(change_text, sql_text):
 @functools.lru_cache(maxsize=8)
 def lint_sql(sql):
     """sqlfluff Postgres lint as (code, line, description) tuples; code PRS = not parseable as Postgres. Cached: guardrails and bundle share one lint."""
-    return tuple((v["code"], v["start_line_no"], v["description"]) for v in sqlfluff.lint(sql, dialect="postgres"))
+    config_path = str(SQLFLUFF_CONFIG_PATH) if SQLFLUFF_CONFIG_PATH.exists() else None
+    return tuple((v["code"], v["start_line_no"], v["description"]) for v in sqlfluff.lint(sql, dialect="postgres", config_path=config_path))
 
 
 def _op_columns(change_json, op_filter=""):

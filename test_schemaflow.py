@@ -1,6 +1,10 @@
 import os
 
 os.environ.setdefault("OPENAI_API_KEY", "dummy")
+os.environ.setdefault("OPENAI_AGENTS_DISABLE_TRACING", "1")
+from agents import set_tracing_disabled
+
+set_tracing_disabled(True)
 
 from schemaflow.serialization import _parse_json_text
 from schemaflow.tracing import _trace_metadata
@@ -316,4 +320,58 @@ _dp = deployment_plan({"plan": {}, "policy": {"destructive_ops": [{"kind": "alte
 assert _dp[0]["gates"] == ["no rollback SQL: take a backup/snapshot before applying"]
 assert [g.split(":")[0] for g in _dp[1]["gates"]] == ["dev deployed and postchecks green", "approval required", "maintenance window", "no rollback SQL"]
 assert _dp[1]["rollback"] == "restore from backup/snapshot"
+
+# P8: split_statements, .sqlfluff config, and bounded SQL self-repair
+from schemaflow.statements import split_statements
+from schemaflow.guardrails import lint_sql
+from schemaflow.pipeline import generate_sql_with_repair
+
+assert destructive_policy("x", "UPDATE t SET note = 'a;b' WHERE id = 1;") == {"destructive_ops": [], "requires_approval": False}
+assert destructive_policy("x", "DO $$ BEGIN EXECUTE 'TRUNCATE t'; END $$;")["destructive_ops"][0]["kind"] == "truncate"
+assert split_statements("SELECT 'unclosed; SELECT 2;") == ["SELECT 'unclosed", " SELECT 2", ""]
+assert destructive_policy("x", "UPDATE t SET note = 'unclosed")["destructive_ops"][0]["kind"] == "update_without_where"
+
+_indented_long_sql = "  ALTER TABLE sales.orders\n    ADD COLUMN very_long_descriptive_column_name VARCHAR(255) DEFAULT 'some_very_long_default_string_that_stays_under_120_chars';\n"
+_lint_codes = {code for code, _, _ in lint_sql(_indented_long_sql)}
+assert not (_lint_codes & {"LT02", "LT05"}), _lint_codes
+assert any(code == "PRS" for code, _, _ in lint_sql("ALTER TABLE (( garbage"))
+
+_repair_change_text = "Add column email TEXT to sales.orders."
+_repair_change_json = {"target_schema": "sales", "target_table": "orders", "operations": [{"op": "add_column", "details": {"column": "email"}}]}
+_repair_plan = {k: ["x"] for k in ("plan_steps", "prechecks", "postchecks", "rollback")}
+_good_sql = "ALTER TABLE sales.orders ADD COLUMN email TEXT;\n-- === ROLLBACK ===\nALTER TABLE sales.orders DROP COLUMN IF EXISTS email;"
+_bad_sql = "ALTER TABLE sales.orders ADD COLUMN email TEXT;"
+
+_calls = []
+def _clean_agent(prompt, attempt):
+    _calls.append((attempt, prompt))
+    return _good_sql
+
+_sql_out, _hist = generate_sql_with_repair(_repair_change_text, _repair_change_json, _repair_plan, "BASE_PROMPT", sql_agent=_clean_agent, dry_run_dsn=None, max_retries=1)
+assert _sql_out == _good_sql and _hist == [] and len(_calls) == 1
+
+_calls.clear()
+def _fix_on_retry_agent(prompt, attempt):
+    _calls.append((attempt, prompt))
+    return _bad_sql if attempt == 0 else _good_sql
+
+_sql_out, _hist = generate_sql_with_repair(_repair_change_text, _repair_change_json, _repair_plan, "BASE_PROMPT", sql_agent=_fix_on_retry_agent, dry_run_dsn=None, max_retries=1)
+assert _sql_out == _good_sql and len(_hist) == 1 and len(_calls) == 2
+assert "PREVIOUS_SQL_DRAFT:\n" + _bad_sql in _calls[1][1]
+assert "rollback_sql_present" in _calls[1][1]
+
+_calls.clear()
+def _always_bad_agent(prompt, attempt):
+    _calls.append((attempt, prompt))
+    return _bad_sql
+
+_sql_out, _hist = generate_sql_with_repair(_repair_change_text, _repair_change_json, _repair_plan, "BASE_PROMPT", sql_agent=_always_bad_agent, dry_run_dsn=None, max_retries=1)
+assert _sql_out == _bad_sql and len(_hist) == 1 and len(_calls) == 2
+
+_calls.clear()
+_sql_out, _hist = generate_sql_with_repair(_repair_change_text, _repair_change_json, _repair_plan, "BASE_PROMPT", sql_agent=_always_bad_agent, dry_run_dsn=None, max_retries=0)
+assert _sql_out == _bad_sql and _hist == [] and len(_calls) == 1
+
+_repaired_review = render_review_checklist({**_cb, "sql_repair": {"attempts": 1, "retried": True, "history": _hist}}, "run.json", "group-1", "pf.json", "mig.py")
+assert "SQL self-repair ran 1 retry attempt(s)" in _repaired_review
 print("ok")

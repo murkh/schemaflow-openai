@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import os
 from importlib.metadata import version
+from pathlib import Path
 import uuid
 
 from dotenv import load_dotenv
@@ -22,6 +23,8 @@ os.environ["OPENAI_API_KEY"] = _clean_openai_api_key(os.getenv("OPENAI_API_KEY")
 PG_DSN = os.getenv("SCHEMAFLOW_PG_DSN") or None
 DRYRUN_DSN = os.getenv("SCHEMAFLOW_DRYRUN_DSN") or None  # separate from PG_DSN: dry-runs execute DDL, so point this at non-prod
 SQL_TEMPLATE_PATH = os.getenv("SCHEMAFLOW_SQL_TEMPLATE_PATH") or None
+SQLFLUFF_CONFIG_PATH = Path(__file__).resolve().parent.parent / ".sqlfluff"
+SQL_MAX_RETRIES = max(0, int(os.getenv("SCHEMAFLOW_SQL_MAX_RETRIES", "1")))
 ENVIRONMENTS = [e.strip() for e in os.getenv("SCHEMAFLOW_ENVIRONMENTS", "dev,staging,prod").split(",") if e.strip()]
 
 
